@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: bash --version | head -n 1 && jq --version && git --version
+      - name: Tests (fake agent-kit, no network)
+        run: bash tests/run.sh
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hygiene scan (secrets, e-mails, IPs, personal paths)
+        run: bash scripts/hygiene-scan.sh
+      - name: Shell scripts parse with the shell their shebang names
+        run: |
+          for f in bin/* lib/*.sh scripts/*.sh tests/*.sh tests/fake/*; do
+            case "$(head -n 1 "$f")" in
+              *bash*) bash -n "$f" ;;
+              '#!/bin/sh'*) sh -n "$f" ;;
+              *) echo "$f: sourced bash library"; bash -n "$f" ;;
+            esac
+          done

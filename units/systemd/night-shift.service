@@ -1,0 +1,24 @@
+# night-shift.service: one night of plan ticks. Started by night-shift.timer; copy both to
+# ~/.config/systemd/user/ and replace every <placeholder>.
+#
+#   <night-shift>   absolute path of your clone of this repo (for example <user-home>/night-shift)
+#   <agent-kit-dir> directory that holds the pinned agent-kit binary (dirname of `command -v agent-kit`)
+#   <claude-dir>    directory that holds the claude CLI (dirname of `command -v claude`)
+[Unit]
+Description=Night shift: unattended Mission Kit plan ticks across repos
+# Runs only when the loop ends broken (exit 3) or misconfigured (exit 1). Optional, see
+# night-shift-notify@.service.
+OnFailure=night-shift-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=<night-shift>/bin/night-shift
+# Exit 5: a repo waits for you (a gate or a question). That is a normal morning, not a failure.
+SuccessExitStatus=5
+# A user unit gets a minimal PATH: list where node, the kit, claude, git, gh/glab and jq live.
+Environment=PATH=<agent-kit-dir>:<claude-dir>:/usr/local/bin:/usr/bin:/bin
+# Only for a non-default config location:
+# Environment=NIGHT_SHIFT_CONFIG=%h/.config/night-shift/config.env
+# Safety net longer than your window; the loop stops itself at the window end.
+TimeoutStartSec=10h
+Nice=10

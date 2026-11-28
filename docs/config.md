@@ -1,0 +1,134 @@
+# Configuration
+
+Night Shift reads two files you create from the examples in the repo root:
+
+| File | Default location | Example |
+|---|---|---|
+| Config | `~/.config/night-shift/config.env` (`$XDG_CONFIG_HOME` is honored) | [`config.env.example`](../config.env.example) |
+| Repos list | `~/.config/night-shift/repos` (`NS_REPOS_FILE`) | [`repos.example`](../repos.example) |
+
+`NIGHT_SHIFT_CONFIG=<file>` or `--config <file>` points at another config. The config is **sourced as
+shell** by all three scripts, so it must not be writable by group or others (the scripts refuse it
+otherwise). Keep it `chmod 600`, outside any repo.
+
+## Config keys
+
+### What runs
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NS_REPOS_FILE` | `~/.config/night-shift/repos` | The repos list (below). |
+| `NS_AGENT_KIT` | `agent-kit` | The Mission Kit CLI: a name on `PATH` or an absolute path. |
+| `NS_KIT_VERSION` | empty | When set, the loop refuses to start unless `agent-kit --version` contains it. Set it to the version you installed (`6.25.0`), so an upgrade is a decision, not a surprise. |
+| `NS_BACKEND` | `claude` | Passed as `countdown --backend`. The budget only works with a backend that reports cost (today `claude`); others record `cost_usd: null`, counted as 0. |
+
+### The window
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NS_WINDOW_START` | `23:00` | Local time the night starts (`HH:MM`). Your timer should start the loop at this time. Tonight's spend is counted from here, even when the loop is started later. |
+| `NS_WINDOW_END` | `06:00` | Local time the night ends. May be after midnight. Outside the window the loop exits 0 without firing. |
+| `NS_FIRE_WINDOW_MIN` | `45` | Passed as `countdown --window-min`. A fire starts only when `now + NS_FIRE_WINDOW_MIN` is not past the window end, so no tick is killed at the end of the night. |
+| `NS_STALL_MIN` | `15` | Passed as `countdown --stall-min`: a job with no output for this long is stopped (Circuit's Dead). |
+
+On a daylight-saving change night the window is off by the shift (one hour).
+
+### Caps
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NS_MAX_FIRES_REPO` | `4` | Fires per repo per pass when every fire exits 0. A repo line can override it with `max_fires=N`. |
+| `NS_MAX_FIRES_NIGHT` | `12` | Fires per night across all repos. |
+| `NS_PASSES` | `1` | Passes over the repos list. With 2 or more, a later pass returns only to repos that hit their cap while still doing work. |
+
+### Billing and budget
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NS_BILLING` | `subscription` | `subscription`: fires run with `ANTHROPIC_API_KEY` removed from their environment, so a stray key cannot switch the agent to paid API billing. `api-key`: every fire goes through `bin/night-shift-key`, which injects the key into that fire only. `api-key` requires at least one of the two budgets below. |
+| `NS_API_KEY_FILE` | empty | File holding the API key (first line). Must be a regular file you own with mode exactly `600`. Empty: `night-shift-key` uses an `ANTHROPIC_API_KEY` already in its environment, else refuses. |
+| `NS_KILL_SWITCH` | `~/.config/night-shift/STOP` | While this file exists, the loop fires nothing and `night-shift-key` runs nothing (exit 10). `touch` it to stop at once. |
+| `NS_NIGHT_BUDGET_USD` | empty | Ceiling for tonight: spend summed from the cost ledgers since the window start. |
+| `NS_MONTH_BUDGET_USD` | empty | Ceiling for the calendar month in UTC, summed from the cost ledgers. |
+| `NS_TICK_BUDGET_USD` | empty | Exported to each fire as `AGENT_KIT_CLAUDE_MAX_BUDGET_USD`: the kit caps one `claude` tick at it, and refuses a fire whose `--budget-remaining` is below it. |
+
+Before each fire the loop computes `min(night budget - spent tonight, month budget - spent this
+month)`, rounds it down to the cent and passes it as `countdown --budget-remaining=<usd>`. When it is 0 or
+less, the night ends without firing. When countdown refuses a fire for the budget (exit 2, reason
+`budget: ...`), the night ends too: every other repo would be refused the same way. With neither budget
+set, no `--budget-remaining` is passed.
+
+The ledgers are `<repo>/.cursor/context/cost-ledger.ndjson` in each listed repo, written by the kit on
+every fire. Spend in a repo that is not on the list (a daytime clone, another machine) is not counted,
+so leave headroom or list those clones too.
+
+### Model per task class
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NS_MODEL_TRIAGE` | empty | `--model` for repos with `class=triage` (small model). |
+| `NS_MODEL_SYNTHESIS` | empty | `--model` for repos with `class=synthesis` (mid model). |
+| `NS_MODEL_CODE` | empty | `--model` for repos with `class=code` (top model). |
+
+An empty value means no `--model`: the repo's plan `worker_model` or `roles.worker.model` in its
+`.cursor/context/config.json` decides. See the README for the mapping.
+
+### State and the morning report
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NS_STATE_DIR` | `~/.local/state/night-shift` (`$XDG_STATE_HOME` is honored) | Lock, run log, fire output and reports. Never inside a repo. |
+| `NS_FIRE_LOG_DAYS` | `14` | Fire output files older than this are deleted at the start of a night. |
+| `NS_PREPROD_BRANCH` | `staging` | The branch the report checks merges against: `origin/<name>` when it exists, else the local branch. |
+| `NS_REPORT_FETCH` | `0` | `1`: the report runs `git fetch --prune --quiet origin` in each repo first. Off by default, so the report touches local refs only. |
+| `NS_REPORT_FILE` | empty | Also copy the report to this file (same as `--out`). |
+| `NS_REPORT_HOOK` | empty | Delivery command, run as `sh -c "$NS_REPORT_HOOK" night-shift-report <report file>`. Write it in single quotes so `"$1"` is expanded when it runs. A failing hook makes the report exit 1. |
+
+## Repos list
+
+One repo per line, in the order the loop visits them. `#` starts a comment.
+
+```text
+<absolute path> [class=triage|synthesis|code] [model=<id>] [max_fires=N]
+```
+
+| Field | Meaning |
+|---|---|
+| path | Absolute path of a clone the loop owns. It must be marked once with `git -C <path> config night-shift.owned true`; an unmarked repo is skipped and reported as broken. |
+| `class=` | Task class: picks `NS_MODEL_TRIAGE`, `NS_MODEL_SYNTHESIS` or `NS_MODEL_CODE`. |
+| `model=` | A model id or alias passed as `--model`, overriding `class=`. |
+| `max_fires=` | Per-repo cap, overriding `NS_MAX_FIRES_REPO`. |
+
+**Worktrees.** Prefer a dedicated clone. In a worktree, plain `git config` writes the config shared by
+every worktree of that repo, so the checkout you edit by hand would read as owned too. To use a
+worktree anyway, give it its own config first:
+`git -C <path> config extensions.worktreeConfig true`, then
+`git -C <path> config --worktree night-shift.owned true`.
+
+## Files the scripts write
+
+| Path (under `NS_STATE_DIR`) | Written by | Content |
+|---|---|---|
+| `lock/` | `night-shift` | Single-instance lock (a directory holding the pid). A lock whose pid is gone is taken over. |
+| `runs.tsv` | `night-shift` | One tab-separated line per fire and per start/end event: `time`, `night`, `repo`, `exit`, `outcome`, `cost_usd`, `plan`, `todo`, `reason`, `branches` (branches the fire created). `-` marks an empty field. |
+| `fires/<stamp>-<repo>-<n>.log` | `night-shift` | The full output of one fire (already redacted by the kit). |
+| `reports/<night>.md` | `night-shift-report` | Each report. |
+
+## Exit codes
+
+| Script | Exit | Meaning |
+|---|---|---|
+| `night-shift` | 0 | Night ended normally (or outside the window, or another instance holds the lock). |
+| | 5 | At least one repo waits for you (a gate or a question) and none is broken. |
+| | 3 | At least one repo is broken (Circuit's Dead, no result line, not owned, not a repo). |
+| | 1 | Configuration or setup error, or the key wrapper refused. |
+| `night-shift-key` | the command's | The command ran. |
+| | 10 | Kill switch on. |
+| | 11 | Key refused: missing, empty, symlink, wrong mode or owner, or no key at all. |
+| | 12 | Usage error. |
+| `night-shift-report` | 0 / 1 | Report written / setup error or the hook failed. |
+
+## Test seam
+
+`NIGHT_SHIFT_TEST_CLOCK=<file>` makes the scripts read the current time (epoch seconds) from that file.
+The tests use it to move the clock without sleeping. Leave it unset in real use.

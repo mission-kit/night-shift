@@ -1,0 +1,10 @@
+# night-shift-report.service: the morning report, collected when it runs (not when the night ended).
+# Delivery (mail, desktop notice) is NS_REPORT_HOOK in the config.
+[Unit]
+Description=Night shift morning report
+OnFailure=night-shift-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=<night-shift>/bin/night-shift-report
+Environment=PATH=/usr/local/bin:/usr/bin:/bin

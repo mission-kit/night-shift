@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  local.night-shift-report.plist: the morning report on macOS. Same placeholders as
+  local.night-shift.plist; <hour>/<minute> is the report time. Delivery is NS_REPORT_HOOK in the config.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.night-shift-report</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string><night-shift>/bin/night-shift-report</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer><hour></integer>
+    <key>Minute</key>
+    <integer><minute></integer>
+  </dict>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string><user-home>/Library/Logs/night-shift-report.out.log</string>
+  <key>StandardErrorPath</key>
+  <string><user-home>/Library/Logs/night-shift-report.err.log</string>
+</dict>
+</plist>

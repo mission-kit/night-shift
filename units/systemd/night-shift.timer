@@ -1,0 +1,13 @@
+# night-shift.timer: starts the loop at the window start. <window-start> is NS_WINDOW_START, as HH:MM.
+# Enable with: systemctl --user daemon-reload && systemctl --user enable --now night-shift.timer
+# For the timer to fire while you are logged out: loginctl enable-linger "$USER"
+[Unit]
+Description=Start the night shift at the window start
+
+[Timer]
+OnCalendar=*-*-* <window-start>:00
+# A start missed while the machine was off runs at boot; the loop does nothing outside the window.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

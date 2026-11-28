@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Fake agent-kit for the tests: no network, no agent, no kit. It answers `--version` and `countdown`.
+#
+# countdown --cwd REPO [flags]:
+#   - appends one line to $FAKE_CALLS: "<repo name><TAB><args after countdown><TAB>key=set|unset"
+#   - takes the first line of $FAKE_DIR/<repo name>.queue, "<exit> <cost|null> <todo|-> <reason...>"
+#     (an empty or missing queue behaves like "2 null - gate exit pending")
+#   - with FAKE_KEY_SEEN set, writes the ANTHROPIC_API_KEY it received to that file
+#   - a reason of "make-branch:<name> ..." creates that branch in REPO with one commit of its own, like a
+#     tick that opened one; "make-empty-branch:<name> ..." creates it at HEAD with no commit
+#   - appends a ledger line to REPO/.cursor/context/cost-ledger.ndjson stamped with the test clock
+#   - moves the test clock ($NIGHT_SHIFT_TEST_CLOCK) forward by FAKE_ADVANCE seconds (default 1800)
+#   - prints some job output, then the AGENT_KIT_RESULT line, and exits with the scripted code
+set -u
+if [ "${1:-}" = --version ]; then
+  echo "${FAKE_KIT_VERSION:-6.25.0}"
+  exit 0
+fi
+[ "${1:-}" = countdown ] || { echo "fake agent-kit: only countdown is faked" >&2; exit 1; }
+shift
+args="$*" repo=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --cwd) repo=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$repo" ] || { echo "fake agent-kit: --cwd missing" >&2; exit 1; }
+name=$(basename "$repo")
+if [ -n "${ANTHROPIC_API_KEY:-}" ]; then keyset=set; else keyset=unset; fi
+printf '%s\t%s\tkey=%s\n' "$name" "$args" "$keyset" >>"$FAKE_CALLS"
+[ -z "${FAKE_KEY_SEEN:-}" ] || printf '%s' "${ANTHROPIC_API_KEY:-}" >"$FAKE_KEY_SEEN"
+
+queue=$FAKE_DIR/$name.queue
+line=''
+if [ -s "$queue" ]; then
+  line=$(head -n 1 "$queue")
+  tail -n +2 "$queue" >"$queue.tmp" && mv "$queue.tmp" "$queue"
+fi
+[ -n "$line" ] || line="2 null - gate exit pending"
+read -r rc cost todo reason <<<"$line"
+case $rc in
+  0) outcome=ok ;;
+  2 | 5) outcome=needs-operator ;;
+  *) outcome=broken ;;
+esac
+case $reason in
+  make-branch:*)
+    b=${reason#make-branch:}
+    b=${b%% *}
+    c=$(git -C "$repo" commit-tree "HEAD^{tree}" -p HEAD -m "fake tick work")
+    git -C "$repo" branch "$b" "$c" >/dev/null 2>&1
+    ;;
+  make-empty-branch:*)
+    b=${reason#make-empty-branch:}
+    b=${b%% *}
+    git -C "$repo" branch "$b" >/dev/null 2>&1
+    ;;
+esac
+
+now=$(cat "$NIGHT_SHIFT_TEST_CLOCK")
+at=$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -r "$now" +%Y-%m-%dT%H:%M:%S.000Z)
+echo $((now + ${FAKE_ADVANCE:-1800})) >"$NIGHT_SHIFT_TEST_CLOCK"
+if [ "$todo" = - ]; then todo_json=null; else todo_json="\"$todo\""; fi
+mkdir -p "$repo/.cursor/context"
+printf '{"at":"%s","repo":"%s","plan":"poc.plan.md","todo":%s,"job":"tick","backend":"claude","model":null,"cost_usd":%s,"input_tokens":null,"output_tokens":null,"exit":%s,"outcome":"%s"}\n' \
+  "$at" "$name" "$todo_json" "$cost" "$rc" "$outcome" >>"$repo/.cursor/context/cost-ledger.ndjson"
+
+echo "countdown: fetching origin"
+echo "result success"
+printf 'AGENT_KIT_RESULT {"outcome":"%s","reason":"%s","repo":"%s","plan":"poc.plan.md","todo":%s,"exit":%s,"cost_usd":%s}\n' \
+  "$outcome" "$reason" "$name" "$todo_json" "$rc" "$cost"
+exit "$rc"

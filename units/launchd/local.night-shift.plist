@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  local.night-shift.plist: starts the loop at the window start on macOS.
+  Copy to ~/Library/LaunchAgents/, replace every <placeholder>, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.night-shift.plist
+  <user-home> is your home directory, <night-shift> your clone of this repo, <hour>/<minute> the
+  window start (NS_WINDOW_START). launchd has no SuccessExitStatus: exit 5 (a repo waits for you) is
+  logged like any other exit; read the morning report instead.
+  launchd runs a job missed during sleep at wake; the loop does nothing outside the window.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.night-shift</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string><night-shift>/bin/night-shift</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer><hour></integer>
+    <key>Minute</key>
+    <integer><minute></integer>
+  </dict>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string><agent-kit-dir>:<claude-dir>:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string><user-home>/Library/Logs/night-shift.out.log</string>
+  <key>StandardErrorPath</key>
+  <string><user-home>/Library/Logs/night-shift.err.log</string>
+  <key>Nice</key>
+  <integer>10</integer>
+</dict>
+</plist>

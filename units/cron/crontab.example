@@ -1,0 +1,12 @@
+# crontab.example: night shift with cron (crontab -e). Replace every <placeholder>.
+# cron's PATH is minimal: set it to reach node, the pinned agent-kit, claude, git, gh/glab and jq.
+PATH=<agent-kit-dir>:<claude-dir>:/usr/local/bin:/usr/bin:/bin
+
+# The loop at the window start (23:00 here, NS_WINDOW_START). The loop has its own lock; flock -n is a
+# second guard that skips the start while an earlier one still runs. Keep <lock-file> outside every
+# repo the loop owns (an untracked file there makes countdown refuse a dirty tree), for example
+# <user-home>/.local/state/night-shift/cron.lock. flock is in util-linux (Linux only).
+0 23 * * * flock -n <lock-file> <night-shift>/bin/night-shift >>"$HOME/.local/state/night-shift/cron.log" 2>&1
+
+# The morning report at 07:30 (after NS_WINDOW_END). Delivery is NS_REPORT_HOOK in the config.
+30 7 * * * <night-shift>/bin/night-shift-report >/dev/null 2>>"$HOME/.local/state/night-shift/cron.log"

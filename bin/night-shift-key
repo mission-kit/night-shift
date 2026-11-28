@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# night-shift-key: run one command with ANTHROPIC_API_KEY in its environment and nowhere else.
+#
+# Usage: night-shift-key [--config FILE] [--] COMMAND [ARGS...]
+#
+# Where the key comes from, in order:
+#   1. NS_API_KEY_FILE (set in the config): the first line of that file. The file must be a regular file
+#      (not a symlink), owned by you, with mode exactly 600 (-rw-------); anything else is refused.
+#   2. ANTHROPIC_API_KEY already in this environment (for a secret manager that injects it).
+# Without either, it refuses.
+#
+# The key is exported only into this process, which then execs COMMAND: it never reaches the loop's own
+# environment, argv (visible in ps), a log, a unit file or a repo. The key is never printed, not even on
+# an error path. Set -x is never used here.
+#
+# Kill switch: when the file named by NS_KILL_SWITCH (default ~/.config/night-shift/STOP) exists, nothing
+# runs. `touch` it to stop paid fires at once; remove it to allow them again.
+#
+# Exit status: COMMAND's own status; 10 the kill switch is on; 11 the key was refused (missing file, bad
+# mode or owner, empty); 12 usage error.
+set -u
+NS_PROG=night-shift-key
+NS_BIN_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=../lib/common.sh
+. "$NS_BIN_DIR/../lib/common.sh"
+
+usage() { ns_err "usage: night-shift-key [--config FILE] [--] COMMAND [ARGS...]"; exit 12; }
+refuse() { ns_err "refused: $*"; exit 11; }
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --config) [ $# -ge 2 ] || usage; NIGHT_SHIFT_CONFIG=$2; shift 2 ;;
+    --config=*) NIGHT_SHIFT_CONFIG=${1#--config=}; shift ;;
+    --) shift; break ;;
+    -h | --help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || usage
+
+# The config is optional here: the wrapper also works with the key and switch in the environment.
+NS_CONFIG_OPTIONAL=1 ns_load_config || exit 12
+
+if [ -e "$NS_KILL_SWITCH" ]; then
+  ns_err "kill switch is on ($NS_KILL_SWITCH exists); not running"
+  exit 10
+fi
+
+key=''
+if [ -n "$NS_API_KEY_FILE" ]; then
+  f=$NS_API_KEY_FILE
+  [ ! -L "$f" ] || refuse "$f is a symlink; point NS_API_KEY_FILE at the file itself"
+  [ -f "$f" ] || refuse "$f is missing or not a regular file"
+  listing=$(ls -ln "$f" 2>/dev/null) || refuse "cannot stat $f"
+  perms=$(printf '%s\n' "$listing" | awk '{print $1}')
+  owner=$(printf '%s\n' "$listing" | awk '{print $3}')
+  # The first 10 characters only: macOS appends @ (extended attributes) or + (ACL).
+  [ "${perms:0:10}" = "-rw-------" ] || refuse "$f must have mode 600 (chmod 600 $f)"
+  [ "$owner" = "$(id -u)" ] || refuse "$f must be owned by you"
+  IFS= read -r key <"$f" || [ -n "$key" ] || refuse "$f is empty"
+  key=${key%$'\r'}
+  key=${key#"${key%%[![:space:]]*}"}
+  key=${key%"${key##*[![:space:]]}"}
+  [ -n "$key" ] || refuse "$f is empty"
+elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+  key=$ANTHROPIC_API_KEY
+else
+  refuse "no key: set NS_API_KEY_FILE in the config, or provide ANTHROPIC_API_KEY in the environment"
+fi
+
+ANTHROPIC_API_KEY=$key
+export ANTHROPIC_API_KEY
+unset key
+exec "$@"

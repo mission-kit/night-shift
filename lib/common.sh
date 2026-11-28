@@ -1,0 +1,213 @@
+# shellcheck shell=bash
+# common.sh: helpers shared by bin/night-shift, bin/night-shift-key and bin/night-shift-report.
+# Sourced, never run. Written for bash 3.2 (macOS) and later: no associative arrays, no mapfile.
+
+NS_VERSION=0.1.0
+
+ns_err() { printf '%s: %s\n' "${NS_PROG:-night-shift}" "$*" >&2; }
+
+# ns_now: the current time in epoch seconds. NIGHT_SHIFT_TEST_CLOCK names a file holding the time, so the
+# tests can move the clock without sleeping. It is a test seam only; leave it unset in real use.
+ns_now() {
+  if [ -n "${NIGHT_SHIFT_TEST_CLOCK:-}" ]; then
+    cat "$NIGHT_SHIFT_TEST_CLOCK"
+  else
+    date +%s
+  fi
+}
+
+# ns_fmt EPOCH FORMAT: local time. ns_fmt_utc EPOCH FORMAT: UTC. GNU date first, then BSD/macOS date.
+ns_fmt() { date -d "@$1" "+$2" 2>/dev/null || date -r "$1" "+$2"; }
+ns_fmt_utc() { date -u -d "@$1" "+$2" 2>/dev/null || date -u -r "$1" "+$2"; }
+
+# ns_hm_seconds HH:MM: seconds since midnight, or failure when the value is not a valid time of day.
+ns_hm_seconds() {
+  case $1 in
+    [0-1][0-9]:[0-5][0-9] | 2[0-3]:[0-5][0-9]) ;;
+    *) return 1 ;;
+  esac
+  echo $((10#${1%%:*} * 3600 + 10#${1##*:} * 60))
+}
+
+# ns_mode_ok FILE: true when FILE is not writable by group or others. Parsed from ls, which works the same
+# on GNU and BSD systems (stat flags differ).
+ns_mode_ok() {
+  local perms
+  perms=$(ls -ld "$1" 2>/dev/null | awk '{print $1}')
+  [ -n "$perms" ] || return 1
+  case ${perms:5:1}${perms:8:1} in
+    *w*) return 1 ;;
+  esac
+  return 0
+}
+
+# ns_load_config: source the config file named by NIGHT_SHIFT_CONFIG (default
+# ~/.config/night-shift/config.env), then fill in the defaults. Set NS_CONFIG_OPTIONAL=1 to allow a
+# missing file (the key wrapper can run on the environment alone).
+ns_load_config() {
+  local cfg_home=${XDG_CONFIG_HOME:-$HOME/.config}
+  NS_CONFIG=${NIGHT_SHIFT_CONFIG:-$cfg_home/night-shift/config.env}
+  if [ -f "$NS_CONFIG" ]; then
+    if ! ns_mode_ok "$NS_CONFIG"; then
+      ns_err "$NS_CONFIG is writable by group or others; chmod 600 it (it is sourced as shell)"
+      return 1
+    fi
+    # shellcheck source=/dev/null
+    . "$NS_CONFIG" || { ns_err "could not read $NS_CONFIG"; return 1; }
+  elif [ "${NS_CONFIG_OPTIONAL:-0}" != 1 ]; then
+    ns_err "config not found: $NS_CONFIG (copy config.env.example there, see docs/config.md)"
+    return 1
+  fi
+
+  NS_REPOS_FILE=${NS_REPOS_FILE:-$cfg_home/night-shift/repos}
+  NS_STATE_DIR=${NS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/night-shift}
+  NS_KILL_SWITCH=${NS_KILL_SWITCH:-$cfg_home/night-shift/STOP}
+  NS_AGENT_KIT=${NS_AGENT_KIT:-agent-kit}
+  NS_KIT_VERSION=${NS_KIT_VERSION:-}
+  NS_BACKEND=${NS_BACKEND:-claude}
+  NS_WINDOW_START=${NS_WINDOW_START:-23:00}
+  NS_WINDOW_END=${NS_WINDOW_END:-06:00}
+  NS_FIRE_WINDOW_MIN=${NS_FIRE_WINDOW_MIN:-45}
+  NS_STALL_MIN=${NS_STALL_MIN:-15}
+  NS_MAX_FIRES_REPO=${NS_MAX_FIRES_REPO:-4}
+  NS_MAX_FIRES_NIGHT=${NS_MAX_FIRES_NIGHT:-12}
+  NS_PASSES=${NS_PASSES:-1}
+  NS_BILLING=${NS_BILLING:-subscription}
+  NS_API_KEY_FILE=${NS_API_KEY_FILE:-}
+  NS_NIGHT_BUDGET_USD=${NS_NIGHT_BUDGET_USD:-}
+  NS_MONTH_BUDGET_USD=${NS_MONTH_BUDGET_USD:-}
+  NS_TICK_BUDGET_USD=${NS_TICK_BUDGET_USD:-}
+  NS_MODEL_TRIAGE=${NS_MODEL_TRIAGE:-}
+  NS_MODEL_SYNTHESIS=${NS_MODEL_SYNTHESIS:-}
+  NS_MODEL_CODE=${NS_MODEL_CODE:-}
+  NS_FIRE_LOG_DAYS=${NS_FIRE_LOG_DAYS:-14}
+  NS_PREPROD_BRANCH=${NS_PREPROD_BRANCH:-staging}
+  NS_REPORT_FETCH=${NS_REPORT_FETCH:-0}
+  NS_REPORT_FILE=${NS_REPORT_FILE:-}
+  NS_REPORT_HOOK=${NS_REPORT_HOOK:-}
+  NS_RUN_LOG=$NS_STATE_DIR/runs.tsv
+  return 0
+}
+
+ns_is_uint() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
+ns_is_usd() {
+  case $1 in
+    '' | .* | *. | *.*.* | *[!0-9.]*) return 1 ;;
+  esac
+}
+
+# ns_read_repos: parse NS_REPOS_FILE into the parallel arrays NS_R_PATH, NS_R_CLASS, NS_R_MODEL, NS_R_MAX.
+# One repo per line: "<absolute path> [class=triage|synthesis|code] [model=<id>] [max_fires=N]".
+# Blank lines and lines starting with # are ignored.
+ns_read_repos() {
+  NS_R_PATH=() NS_R_CLASS=() NS_R_MODEL=() NS_R_MAX=()
+  if [ ! -f "$NS_REPOS_FILE" ]; then
+    ns_err "repos file not found: $NS_REPOS_FILE (see repos.example)"
+    return 1
+  fi
+  local line lineno=0 path class model max kv
+  set -f
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    line=${line%%#*}
+    # shellcheck disable=SC2086
+    set -- $line
+    [ $# -gt 0 ] || continue
+    path=$1 class='' model='' max=$NS_MAX_FIRES_REPO
+    shift
+    case $path in
+      /*) ;;
+      *) ns_err "$NS_REPOS_FILE:$lineno: repo path must be absolute: $path"; set +f; return 1 ;;
+    esac
+    for kv in "$@"; do
+      case $kv in
+        class=triage | class=synthesis | class=code) class=${kv#class=} ;;
+        class=*) ns_err "$NS_REPOS_FILE:$lineno: class must be triage, synthesis or code"; set +f; return 1 ;;
+        model=*)
+          model=${kv#model=}
+          case $model in
+            '' | *[!A-Za-z0-9._:/@\[\]-]*) ns_err "$NS_REPOS_FILE:$lineno: bad model value"; set +f; return 1 ;;
+          esac
+          ;;
+        max_fires=*)
+          max=${kv#max_fires=}
+          ns_is_uint "$max" && [ "$max" -gt 0 ] || { ns_err "$NS_REPOS_FILE:$lineno: max_fires must be a positive integer"; set +f; return 1; }
+          ;;
+        *) ns_err "$NS_REPOS_FILE:$lineno: unknown key: $kv"; set +f; return 1 ;;
+      esac
+    done
+    NS_R_PATH+=("${path%/}") NS_R_CLASS+=("$class") NS_R_MODEL+=("$model") NS_R_MAX+=("$max")
+  done <"$NS_REPOS_FILE"
+  set +f
+  if [ ${#NS_R_PATH[@]} -eq 0 ]; then
+    ns_err "no repos listed in $NS_REPOS_FILE"
+    return 1
+  fi
+}
+
+# ns_model_for INDEX: the --model value for repo INDEX, or empty for "pass no --model" (then the plan's
+# worker_model or roles.worker in the repo's .cursor/context/config.json decide, as the kit documents).
+ns_model_for() {
+  if [ -n "${NS_R_MODEL[$1]}" ]; then
+    echo "${NS_R_MODEL[$1]}"
+    return
+  fi
+  case ${NS_R_CLASS[$1]} in
+    triage) echo "$NS_MODEL_TRIAGE" ;;
+    synthesis) echo "$NS_MODEL_SYNTHESIS" ;;
+    code) echo "$NS_MODEL_CODE" ;;
+    *) echo '' ;;
+  esac
+}
+
+# ns_spend SINCE UNTIL MONTH: prints "<night total> <month total>" in USD, summed over the cost ledgers of
+# every listed repo. SINCE and UNTIL are UTC stamps (YYYY-MM-DDTHH:MM:SS, UNTIL may be empty for "now");
+# MONTH is YYYY-MM (UTC). Lines that are not JSON objects are skipped; a null cost counts as 0.
+ns_spend() {
+  local files=() p f
+  for p in "${NS_R_PATH[@]}"; do
+    f=$p/.cursor/context/cost-ledger.ndjson
+    [ -f "$f" ] && files+=("$f")
+  done
+  if [ ${#files[@]} -eq 0 ]; then
+    echo "0 0"
+    return 0
+  fi
+  jq -rRn --arg since "$1" --arg until "$2" --arg month "$3" '
+    [inputs | fromjson? | select(type == "object")] as $l
+    | ($l | map(select((.at // "") >= $since and ($until == "" or (.at // "") < $until))
+                | (.cost_usd // 0) | numbers) | add // 0) as $night
+    | ($l | map(select((.at // "") | startswith($month)) | (.cost_usd // 0) | numbers) | add // 0) as $mon
+    | "\($night) \($mon)"' "${files[@]}"
+}
+
+# ns_repo_spend REPO SINCE UNTIL: USD spent by one repo in the window.
+ns_repo_spend() {
+  local f=$1/.cursor/context/cost-ledger.ndjson
+  [ -f "$f" ] || { echo 0; return 0; }
+  jq -rRn --arg since "$2" --arg until "$3" '
+    [inputs | fromjson? | select(type == "object")
+     | select((.at // "") >= $since and ($until == "" or (.at // "") < $until))
+     | (.cost_usd // 0) | numbers] | add // 0' "$f"
+}
+
+# ns_preprod_ref REPO: the ref merges are checked against: origin/<NS_PREPROD_BRANCH> when it exists, else
+# the local branch, else nothing.
+ns_preprod_ref() {
+  if git -C "$1" rev-parse --verify --quiet "refs/remotes/origin/$NS_PREPROD_BRANCH" >/dev/null; then
+    echo "origin/$NS_PREPROD_BRANCH"
+  elif git -C "$1" rev-parse --verify --quiet "refs/heads/$NS_PREPROD_BRANCH" >/dev/null; then
+    echo "$NS_PREPROD_BRANCH"
+  fi
+}
+
+# ns_money X: X formatted with two decimals.
+ns_money() { awk -v x="$1" 'BEGIN { printf "%.2f", x }'; }
+
+# ns_clean_field TEXT: one log field: tabs and newlines become spaces, empty becomes "-".
+ns_clean_field() {
+  local v
+  v=$(printf '%s' "$1" | tr '\t\r\n' '   ')
+  [ -n "$v" ] || v=-
+  printf '%s' "$v"
+}

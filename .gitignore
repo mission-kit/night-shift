@@ -1,0 +1,10 @@
+# local config and secrets
+config.env
+repos
+*.key
+.env
+# runtime files
+*.lock
+*.log
+*.pid
+runs.tsv

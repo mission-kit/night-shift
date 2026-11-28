@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# night-shift: one unattended night of Mission Kit plan ticks across several repos, one fire at a time.
+#
+# Usage: night-shift [--config FILE] [--check]
+#
+# The operating system timer starts this script at the window start (systemd user timer, launchd or
+# cron, see units/). It never schedules anything itself and never pushes or merges: every fire is one
+# `agent-kit countdown`, and the kit's own tick contract does the git work (never /git-prod).
+#
+# The loop is linear by construction. For each repo in the repos file, in order:
+#   exit 0          the fire did work: fire the same repo again, up to its max_fires
+#   exit 0 + "plan exhausted"   nothing left in that repo: next repo
+#   exit 2          a gate exit is pending: next repo. If the reason starts with "budget:", end the night
+#   exit 5          the agent asked a question (needs operator): next repo
+#   exit 3          Circuit's Dead: next repo, reported as broken
+#   anything else   next repo, reported as broken
+# The night ends at the window end (a fire only starts when its whole --window-min fits before it), at
+# NS_MAX_FIRES_NIGHT fires, when the budget left is 0 or less, or when the kill switch file exists.
+#
+# Before each fire the budget left is computed from the cost ledgers of every listed repo
+# (<repo>/.cursor/context/cost-ledger.ndjson, written by the kit): the night budget minus what was spent
+# since tonight's window start, and the month budget minus what was spent this UTC month, whichever is
+# smaller. It goes to countdown as --budget-remaining=<usd>, so the kit refuses a fire it cannot cover.
+#
+# Exit status: 0 the night ended normally; 5 at least one repo is waiting for you (gate or question) and
+# none is broken; 3 at least one repo is broken; 1 a configuration or setup error (nothing fired, or the
+# key wrapper refused). Each fire is one line in $NS_STATE_DIR/runs.tsv; the full output of each fire is
+# in $NS_STATE_DIR/fires/.
+set -u
+NS_PROG=night-shift
+NS_BIN_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=../lib/common.sh
+. "$NS_BIN_DIR/../lib/common.sh"
+
+CHECK_ONLY=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --config) [ $# -ge 2 ] || { ns_err "--config needs a file"; exit 1; }; NIGHT_SHIFT_CONFIG=$2; shift 2 ;;
+    --config=*) NIGHT_SHIFT_CONFIG=${1#--config=}; shift ;;
+    --check) CHECK_ONLY=1; shift ;;
+    -h | --help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
+    --version) echo "night-shift $NS_VERSION"; exit 0 ;;
+    *) ns_err "unknown argument: $1 (see --help)"; exit 1 ;;
+  esac
+done
+
+ns_load_config || exit 1
+# The key wrapper runs as a child and must read the same config.
+export NIGHT_SHIFT_CONFIG="$NS_CONFIG"
+command -v jq >/dev/null 2>&1 || { ns_err "jq is required (it reads the kit's cost ledger and result line)"; exit 1; }
+ns_read_repos || exit 1
+
+# --- validate the configuration -------------------------------------------------------------------
+for v in NS_FIRE_WINDOW_MIN NS_STALL_MIN NS_MAX_FIRES_REPO NS_MAX_FIRES_NIGHT NS_PASSES NS_FIRE_LOG_DAYS; do
+  eval "val=\${$v}"
+  ns_is_uint "$val" && [ "$val" -gt 0 ] || { ns_err "$v must be a positive integer"; exit 1; }
+done
+for v in NS_NIGHT_BUDGET_USD NS_MONTH_BUDGET_USD NS_TICK_BUDGET_USD; do
+  eval "val=\${$v}"
+  [ -z "$val" ] || ns_is_usd "$val" || { ns_err "$v must be a number in USD, like 20 or 12.50"; exit 1; }
+done
+start_s=$(ns_hm_seconds "$NS_WINDOW_START") || { ns_err "NS_WINDOW_START must be HH:MM"; exit 1; }
+end_s=$(ns_hm_seconds "$NS_WINDOW_END") || { ns_err "NS_WINDOW_END must be HH:MM"; exit 1; }
+window_len=$(((end_s - start_s + 86400) % 86400))
+[ "$window_len" -gt 0 ] || { ns_err "NS_WINDOW_START and NS_WINDOW_END must differ"; exit 1; }
+case $NS_BILLING in
+  subscription) ;;
+  api-key)
+    if [ -z "$NS_NIGHT_BUDGET_USD" ] && [ -z "$NS_MONTH_BUDGET_USD" ]; then
+      ns_err "NS_BILLING=api-key needs NS_NIGHT_BUDGET_USD or NS_MONTH_BUDGET_USD (no uncapped paid nights)"
+      exit 1
+    fi
+    ;;
+  *) ns_err "NS_BILLING must be subscription or api-key"; exit 1 ;;
+esac
+if ! command -v "$NS_AGENT_KIT" >/dev/null 2>&1; then
+  ns_err "agent-kit CLI not found: $NS_AGENT_KIT (install the pinned version, see README)"
+  exit 1
+fi
+if [ -n "$NS_KIT_VERSION" ]; then
+  kit_version=$("$NS_AGENT_KIT" --version 2>/dev/null | head -n 1)
+  case $kit_version in
+    *"$NS_KIT_VERSION"*) ;;
+    *) ns_err "agent-kit reports version '${kit_version:-none}', NS_KIT_VERSION pins $NS_KIT_VERSION"; exit 1 ;;
+  esac
+fi
+
+# --- tonight's window ---------------------------------------------------------------------------
+# Seconds of day come from the local clock, so the window follows local time. On a daylight-saving
+# change night the window is off by the shift (one hour).
+now=$(ns_now)
+sod=$((10#$(ns_fmt "$now" %H) * 3600 + 10#$(ns_fmt "$now" %M) * 60 + 10#$(ns_fmt "$now" %S)))
+night_start=$((now - (sod - start_s + 86400) % 86400))
+night_end=$((night_start + window_len))
+NIGHT_ID=$(ns_fmt_utc "$night_start" %Y-%m-%dT%H:%M:%SZ)
+SINCE=$(ns_fmt_utc "$night_start" %Y-%m-%dT%H:%M:%S)
+
+# budget_left: prints the USD left for the next fire (two decimals, may be negative), or nothing when no
+# budget is configured. Fails when the ledgers cannot be read, so the loop never fires unchecked.
+budget_left() {
+  local spend night month
+  spend=$(ns_spend "$SINCE" "" "$(ns_fmt_utc "$(ns_now)" %Y-%m)") || return 1
+  night=${spend%% *} month=${spend##* }
+  awk -v nb="$NS_NIGHT_BUDGET_USD" -v mb="$NS_MONTH_BUDGET_USD" -v ns="$night" -v ms="$month" 'BEGIN {
+    have = 0
+    if (nb != "") { left = nb - ns; have = 1 }
+    if (mb != "") { x = mb - ms; if (!have || x < left) left = x; have = 1 }
+    if (!have) exit 0
+    if (left > 0) left = int(left * 100 + 1e-6) / 100   # round down to the cent
+    printf "%.2f\n", left
+  }'
+}
+
+if [ "$CHECK_ONLY" = 1 ]; then
+  echo "night-shift $NS_VERSION: config $NS_CONFIG"
+  echo "window: $(ns_fmt "$night_start" '%Y-%m-%d %H:%M') to $(ns_fmt "$night_end" '%Y-%m-%d %H:%M') (local)"
+  if [ "$now" -lt "$night_end" ]; then echo "now: inside the window"; else echo "now: outside the window"; fi
+  left=$(budget_left) || { ns_err "cost ledgers could not be read"; exit 1; }
+  echo "budget left for the next fire: ${left:-no budget configured} (billing: $NS_BILLING)"
+  rc=0
+  for i in "${!NS_R_PATH[@]}"; do
+    p=${NS_R_PATH[$i]} m=$(ns_model_for "$i")
+    if [ ! -d "$p" ] || ! git -C "$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      echo "repo $p: NOT a git working tree"; rc=1
+    elif [ "$(git -C "$p" config --get night-shift.owned 2>/dev/null)" != true ]; then
+      echo "repo $p: not marked as owned by the loop (git -C $p config night-shift.owned true)"; rc=1
+    else
+      echo "repo $p: ok, max_fires ${NS_R_MAX[$i]}, model ${m:-from the plan or roles.worker}"
+    fi
+  done
+  exit $rc
+fi
+
+# --- single instance ------------------------------------------------------------------------------
+mkdir -p "$NS_STATE_DIR/fires" || { ns_err "cannot create $NS_STATE_DIR"; exit 1; }
+LOCK=$NS_STATE_DIR/lock
+take_lock() {
+  if mkdir "$LOCK" 2>/dev/null; then
+    echo $$ >"$LOCK/pid"
+    return 0
+  fi
+  local holder
+  holder=$(cat "$LOCK/pid" 2>/dev/null)
+  if [ -z "$holder" ] || kill -0 "$holder" 2>/dev/null; then
+    ns_err "another night-shift is running (pid ${holder:-unknown}); if it is not, remove $LOCK"
+    return 1
+  fi
+  rm -rf "$LOCK" && mkdir "$LOCK" 2>/dev/null && echo $$ >"$LOCK/pid"
+}
+take_lock || exit 0
+trap 'rm -rf "$LOCK"' EXIT
+trap 'exit 143' TERM INT HUP
+
+log_line() { # repo exit outcome cost plan todo reason branches
+  local t line
+  t=$(ns_fmt_utc "$(ns_now)" %Y-%m-%dT%H:%M:%SZ)
+  line=$t
+  for f in "$NIGHT_ID" "$@"; do line="$line"$'\t'"$(ns_clean_field "$f")"; done
+  printf '%s\n' "$line" >>"$NS_RUN_LOG"
+  printf '%s\n' "$line"
+}
+event() { log_line - - "event:$1" - - - "${2:-}" -; }
+
+find "$NS_STATE_DIR/fires" -type f -name '*.log' -mtime +"$NS_FIRE_LOG_DAYS" -exec rm -f {} + 2>/dev/null
+
+if [ "$now" -ge "$night_end" ]; then
+  ns_err "outside the window ($NS_WINDOW_START to $NS_WINDOW_END local); nothing to do"
+  exit 0
+fi
+
+[ -z "$NS_TICK_BUDGET_USD" ] || export AGENT_KIT_CLAUDE_MAX_BUDGET_USD="$NS_TICK_BUDGET_USD"
+event start "repos ${#NS_R_PATH[@]}, until $(ns_fmt_utc "$night_end" %Y-%m-%dT%H:%M:%SZ), billing $NS_BILLING"
+
+# --- the loop -------------------------------------------------------------------------------------
+fires_night=0 broken=0 waiting=0 stop_cause='' final=0
+# per-repo state, parallel to NS_R_PATH: last exit, and "1" when the repo still had work at its cap
+R_AGAIN=()
+for i in "${!NS_R_PATH[@]}"; do R_AGAIN[$i]=1; done
+
+# fire INDEX: one countdown in repo INDEX. Sets RC, OUTCOME, REASON.
+fire() {
+  local i=$1 repo=${NS_R_PATH[$1]} model stamp flog res json fields before after branches left base b
+  left=$2
+  model=$(ns_model_for "$i")
+  stamp=$(ns_fmt_utc "$(ns_now)" %Y%m%dT%H%M%SZ)
+  flog=$NS_STATE_DIR/fires/$stamp-$(basename "$repo")-$((fires_night + 1)).log
+  local args=(countdown --cwd "$repo" --backend "$NS_BACKEND" --window-min "$NS_FIRE_WINDOW_MIN" --stall-min "$NS_STALL_MIN")
+  [ -z "$model" ] || args+=(--model "$model")
+  [ -z "$left" ] || args+=("--budget-remaining=$left")
+  before=$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null | sort)
+  base=$(ns_preprod_ref "$repo")
+  [ -n "$base" ] || base=$(git -C "$repo" rev-parse --verify --quiet HEAD)
+  if [ "$NS_BILLING" = api-key ]; then
+    "$NS_BIN_DIR/night-shift-key" --config "$NS_CONFIG" -- "$NS_AGENT_KIT" "${args[@]}" >"$flog" 2>&1 </dev/null
+  else
+    # Subscription billing: make sure a stray ANTHROPIC_API_KEY in this environment does not switch the
+    # agent to paid API billing behind your back.
+    env -u ANTHROPIC_API_KEY "$NS_AGENT_KIT" "${args[@]}" >"$flog" 2>&1 </dev/null
+  fi
+  RC=$?
+  after=$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null | sort)
+  # Branches this fire created that carry commits not yet in the pre-production branch (or, without one,
+  # not in the commit the fire started from). The morning report drops an item once all of them are
+  # merged; an empty branch would look merged from the start, so it is not recorded.
+  branches=''
+  for b in $(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after")); do
+    if [ -n "$base" ] && [ "$(git -C "$repo" rev-list --count "$base..refs/heads/$b" 2>/dev/null || echo 0)" -gt 0 ]; then
+      branches=${branches:+$branches,}$b
+    fi
+  done
+  OUTCOME=broken REASON="no AGENT_KIT_RESULT line (exit $RC); see $flog" PLAN='' TODO='' COST=''
+  res=$(grep '^AGENT_KIT_RESULT ' "$flog" | tail -n 1)
+  if [ -n "$res" ]; then
+    json=${res#AGENT_KIT_RESULT }
+    if fields=$(printf '%s' "$json" | jq -r '
+        [.outcome, .reason, .plan, .todo, .cost_usd]
+        | map(if . == null then "" else tostring | gsub("[\t\r\n\u001f]"; " ") end)
+        | join("\u001f")' 2>/dev/null); then
+      IFS=$'\x1f' read -r OUTCOME REASON PLAN TODO COST <<<"$fields"
+      [ -n "$OUTCOME" ] || OUTCOME=broken
+    fi
+  fi
+  log_line "$repo" "$RC" "$OUTCOME" "$COST" "$PLAN" "$TODO" "$REASON" "$branches"
+}
+
+pass=1
+while [ "$pass" -le "$NS_PASSES" ] && [ -z "$stop_cause" ]; do
+  any=0
+  for i in "${!NS_R_PATH[@]}"; do
+    [ -z "$stop_cause" ] || break
+    [ "${R_AGAIN[$i]}" = 1 ] || continue
+    R_AGAIN[$i]=0
+    any=1
+    repo=${NS_R_PATH[$i]} fires_repo=0
+    if [ ! -d "$repo" ] || ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      log_line "$repo" - skipped - - - "not a git working tree" -
+      broken=1
+      continue
+    fi
+    if [ "$(git -C "$repo" config --get night-shift.owned 2>/dev/null)" != true ]; then
+      log_line "$repo" - skipped - - - "not marked as owned by the loop: git config night-shift.owned true" -
+      broken=1
+      continue
+    fi
+    while :; do
+      if [ -e "$NS_KILL_SWITCH" ]; then stop_cause="kill switch $NS_KILL_SWITCH"; break; fi
+      if [ "$fires_night" -ge "$NS_MAX_FIRES_NIGHT" ]; then stop_cause="night cap of $NS_MAX_FIRES_NIGHT fires"; break; fi
+      if [ $(($(ns_now) + NS_FIRE_WINDOW_MIN * 60)) -gt "$night_end" ]; then stop_cause="window end"; break; fi
+      if ! left=$(budget_left); then stop_cause="cost ledgers unreadable"; broken=1; break; fi
+      if [ -n "$left" ] && awk -v l="$left" 'BEGIN { exit !(l <= 0) }'; then stop_cause="budget exhausted"; break; fi
+      fire "$i" "$left"
+      fires_night=$((fires_night + 1)) fires_repo=$((fires_repo + 1))
+      case $RC in
+        0)
+          case $REASON in "plan exhausted"*) break ;; esac
+          if [ "$fires_repo" -ge "${NS_R_MAX[$i]}" ]; then R_AGAIN[$i]=1; break; fi
+          ;;
+        2)
+          case $REASON in budget:*) stop_cause="budget: countdown refused the fire"; break ;; esac
+          waiting=1
+          break
+          ;;
+        5) waiting=1; break ;;
+        10) stop_cause="kill switch (key wrapper)"; break ;;
+        11 | 12) stop_cause="key wrapper refused to run; see the fire log"; final=1; break ;;
+        *) broken=1; break ;;
+      esac
+    done
+  done
+  [ "$any" = 1 ] || break
+  pass=$((pass + 1))
+done
+
+[ -n "$stop_cause" ] || stop_cause="all repos visited"
+event end "$stop_cause; $fires_night fires"
+if [ "$final" -ne 0 ]; then exit "$final"; fi
+if [ "$broken" = 1 ]; then exit 3; fi
+if [ "$waiting" = 1 ]; then exit 5; fi
+exit 0

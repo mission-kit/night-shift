@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# night-shift-report: the morning report for the last night, collected when it is sent.
+#
+# Usage: night-shift-report [--config FILE] [--night ID] [--out FILE] [--no-hook]
+#
+# It reads the night-shift run log ($NS_STATE_DIR/runs.tsv) and the cost ledgers, then checks every open
+# item against the current state of the repo, so anything you resolved between the end of the night and
+# now is dropped. All checks use local files and local refs; set NS_REPORT_FETCH=1 to run
+# `git fetch --prune origin` in each repo first (the only network call, off by default).
+#
+# An item counts as resolved when any of these holds:
+#   - its to-do is now completed or cancelled in the plan file (.cursor/plans/<plan>)
+#   - .cursor/HANDOFF.md has a line starting with DONE or DECIDED (after an optional list marker or
+#     bold) that names the to-do id (or the plan, when the item has no to-do)
+#   - for a gate (exit 2): .cursor/context/gate-exit.json exists with no pending entry left and no
+#     gate-exit/* branch is unmerged
+#   - every branch the item cites (branches the fire created that carry their own commits, and the
+#     branches of pending gate exits) is merged into NS_PREPROD_BRANCH (origin/<name> when it exists,
+#     else the local branch), as `git branch -a --merged` sees it. A squash merge is not seen this way;
+#     the to-do and HANDOFF checks usually catch those.
+#
+# Output: markdown on stdout, also written to $NS_STATE_DIR/reports/<night>.md and to --out FILE (or
+# NS_REPORT_FILE). When NS_REPORT_HOOK is set (and --no-hook is not given) it runs as
+# `sh -c "$NS_REPORT_HOOK" night-shift-report <report file>`, for mail or a desktop notice.
+# Exit status: 0 report written; 1 setup error or the hook failed.
+set -u
+NS_PROG=night-shift-report
+NS_BIN_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=../lib/common.sh
+. "$NS_BIN_DIR/../lib/common.sh"
+
+NIGHT='' OUT='' RUN_HOOK=1
+while [ $# -gt 0 ]; do
+  case $1 in
+    --config) [ $# -ge 2 ] || { ns_err "--config needs a file"; exit 1; }; NIGHT_SHIFT_CONFIG=$2; shift 2 ;;
+    --night) [ $# -ge 2 ] || { ns_err "--night needs an id"; exit 1; }; NIGHT=$2; shift 2 ;;
+    --out) [ $# -ge 2 ] || { ns_err "--out needs a file"; exit 1; }; OUT=$2; shift 2 ;;
+    --no-hook) RUN_HOOK=0; shift ;;
+    -h | --help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
+    *) ns_err "unknown argument: $1 (see --help)"; exit 1 ;;
+  esac
+done
+
+ns_load_config || exit 1
+command -v jq >/dev/null 2>&1 || { ns_err "jq is required"; exit 1; }
+ns_read_repos || exit 1
+[ -n "$OUT" ] || OUT=$NS_REPORT_FILE
+
+if [ ! -s "$NS_RUN_LOG" ]; then
+  echo "# Night shift report"
+  echo
+  echo "No night recorded yet ($NS_RUN_LOG is empty or missing)."
+  exit 0
+fi
+[ -n "$NIGHT" ] || NIGHT=$(awk -F'\t' 'NF >= 9 { n = $2 } END { print n }' "$NS_RUN_LOG")
+
+now=$(ns_now)
+SINCE=${NIGHT%Z}
+END_LINE=$(awk -F'\t' -v n="$NIGHT" '$2 == n && $5 == "event:end" { l = $0 } END { print l }' "$NS_RUN_LOG")
+if [ -n "$END_LINE" ]; then
+  UNTIL=$(printf '%s\n' "$END_LINE" | awk -F'\t' '{ t = $1; sub(/Z$/, "", t); print t }')
+  ENDED=$(printf '%s\n' "$END_LINE" | awk -F'\t' '{ print $9 }')
+else
+  UNTIL='' ENDED='still running, or stopped without an end line'
+fi
+MONTH=$(ns_fmt_utc "$now" %Y-%m)
+
+if [ "$NS_REPORT_FETCH" = 1 ]; then
+  for p in "${NS_R_PATH[@]}"; do
+    git -C "$p" fetch --prune --quiet origin >/dev/null 2>&1 || FETCH_FAILED="${FETCH_FAILED:-}${FETCH_FAILED:+, }$(basename "$p")"
+  done
+fi
+
+todo_status() { # repo plan todo -> status from the plan front matter, or nothing
+  local file
+  file=$(find "$1/.cursor" -type f -name "$(basename "$2")" 2>/dev/null | head -n 1)
+  [ -n "$file" ] || return 0
+  awk -v id="$3" -v q="'" '
+    function strip(s) { gsub(/^[ \t]*|[ \t]*$/, "", s); gsub("^[\"" q "]|[\"" q "]$", "", s); return s }
+    /^[ \t]*-[ \t]*id:/ { v = $0; sub(/^[ \t]*-[ \t]*id:/, "", v); cur = strip(v); next }
+    cur == id && /^[ \t]*status:/ { v = $0; sub(/^[ \t]*status:/, "", v); print strip(v); exit }
+  ' "$file"
+}
+
+handoff_marks() { # repo word -> true when HANDOFF has a DONE/DECIDED line naming word
+  local f=$1/.cursor/HANDOFF.md
+  [ -f "$f" ] && [ -n "$2" ] || return 1
+  grep -E '^[[:space:]]*([-*+][[:space:]]+)?(\*\*)?(DONE|DECIDED)([^A-Za-z0-9_]|$)' "$f" | grep -Fqw -- "$2"
+}
+
+# cited_branches repo branches exit -> one branch per line, each an existing ref: the branches the fire
+# created with commits of their own (recorded by the loop), plus the branches of pending gate exits.
+cited_branches() {
+  local repo=$1 created=$2 rc=$3 b
+  {
+    [ "$created" = - ] || printf '%s\n' "$created" | tr ',' '\n'
+    if [ "$rc" = 2 ] && [ -f "$repo/.cursor/context/gate-exit.json" ]; then
+      jq -r '.pending[]? | .branch // empty' "$repo/.cursor/context/gate-exit.json" 2>/dev/null
+    fi
+  } | sort -u | while IFS= read -r b; do
+    [ -n "$b" ] || continue
+    if git -C "$repo" rev-parse --verify --quiet "refs/heads/$b" >/dev/null ||
+      git -C "$repo" rev-parse --verify --quiet "refs/remotes/origin/$b" >/dev/null; then
+      printf '%s\n' "$b"
+    fi
+  done
+}
+
+all_merged() { # repo preprod branch... -> true when every branch is merged into preprod
+  local repo=$1 pre=$2 merged b
+  shift 2
+  [ $# -gt 0 ] || return 1
+  merged=$(git -C "$repo" branch -a --merged "$pre" --format='%(refname:short)' 2>/dev/null)
+  for b in "$@"; do
+    printf '%s\n' "$merged" | grep -Fxq -e "$b" -e "origin/$b" || return 1
+  done
+}
+
+# resolved_why repo exit plan todo reason branches -> prints why the item is resolved, or fails
+resolved_why() {
+  local repo=$1 rc=$2 plan=$3 todo=$4 reason=$5 created=$6 st pre gate list word
+  [ "$plan" = - ] && plan=''
+  [ "$todo" = - ] && todo=''
+  if [ -n "$plan" ] && [ -n "$todo" ]; then
+    st=$(todo_status "$repo" "$plan" "$todo")
+    case $st in completed | cancelled) echo "to-do $todo is $st"; return 0 ;; esac
+  fi
+  word=${todo:-${plan:+$(basename "$plan")}}
+  if [ -n "$word" ] && handoff_marks "$repo" "$word"; then
+    echo "HANDOFF marks $word DONE or DECIDED"
+    return 0
+  fi
+  pre=$(ns_preprod_ref "$repo")
+  if [ "$rc" = 2 ] && [ -n "$pre" ]; then
+    # Triaged: the marker exists, is readable and has no pending entry, and no gate-exit branch is left
+    # unmerged (countdown also stops on an unmerged gate-exit branch that has no marker entry).
+    gate=$repo/.cursor/context/gate-exit.json
+    if [ -f "$gate" ] && [ "$(jq -r '(.pending // []) | length' "$gate" 2>/dev/null)" = 0 ] &&
+      ! git -C "$repo" branch -a --no-merged "$pre" --format='%(refname:short)' 2>/dev/null |
+        grep -Eq '^(origin/)?gate-exit/'; then
+      echo "gate exit triaged"
+      return 0
+    fi
+  fi
+  if [ -n "$pre" ]; then
+    list=$(cited_branches "$repo" "$created" "$rc")
+    if [ -n "$list" ]; then
+      # shellcheck disable=SC2086
+      if all_merged "$repo" "$pre" $list; then
+        echo "merged into $pre: $(printf '%s' "$list" | paste -sd, - | sed 's/,/, /g')"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+DONE='' NEEDS='' BROKEN='' DROPPED='' n_done=0 n_needs=0 n_broken=0 n_dropped=0 budget_stops=0
+
+# Every fire of the night, for the Done list.
+while IFS=$'\t' read -r t night repo rc outcome cost plan todo reason branches; do
+  [ "$night" = "$NIGHT" ] && [ "$repo" != - ] || continue
+  [ "$rc" = 0 ] || continue
+  n_done=$((n_done + 1))
+  line="- \`$(basename "$repo")\`"
+  [ "$plan" = - ] || line="$line, plan \`$plan\`"
+  [ "$todo" = - ] || line="$line, to-do \`$todo\`"
+  [ "$cost" = - ] || line="$line, \$$(ns_money "$cost")"
+  case $reason in "plan exhausted"*) line="$line (plan exhausted)" ;; esac
+  DONE="$DONE$line
+"
+done <"$NS_RUN_LOG"
+
+# The last fire of each repo decides whether it waits for you or is broken.
+LAST=$(awk -F'\t' -v n="$NIGHT" '$2 == n && $3 != "-" { if (!($3 in last)) order[++k] = $3; last[$3] = $0 }
+  END { for (i = 1; i <= k; i++) print last[order[i]] }' "$NS_RUN_LOG")
+while IFS=$'\t' read -r t night repo rc outcome cost plan todo reason branches; do
+  [ -n "$repo" ] || continue
+  case $rc in
+    0) continue ;;
+    2)
+      case $reason in budget:*) budget_stops=$((budget_stops + 1)); continue ;; esac
+      kind=needs
+      ;;
+    5) kind=needs ;;
+    *) kind=broken ;;
+  esac
+  name=$(basename "$repo")
+  item="- \`$name\`"
+  [ "$todo" = - ] || item="$item, to-do \`$todo\`"
+  [ "$plan" = - ] || item="$item (\`$plan\`)"
+  item="$item: $reason (exit $rc)"
+  if [ -d "$repo" ] && why=$(resolved_why "$repo" "$rc" "$plan" "$todo" "$reason" "$branches"); then
+    n_dropped=$((n_dropped + 1))
+    dtodo=''
+    [ "$todo" = - ] || dtodo=" \`$todo\`"
+    DROPPED="$DROPPED- \`$name\`$dtodo: $why
+"
+    continue
+  fi
+  if [ "$kind" = needs ]; then
+    n_needs=$((n_needs + 1))
+    NEEDS="$NEEDS$item
+"
+  else
+    n_broken=$((n_broken + 1))
+    BROKEN="$BROKEN$item
+"
+  fi
+done <<<"$LAST"
+
+spend=$(ns_spend "$SINCE" "$UNTIL" "$MONTH") || { ns_err "cost ledgers could not be read"; exit 1; }
+night_usd=${spend%% *} month_usd=${spend##* }
+
+render() {
+  echo "# Night shift report: $NIGHT"
+  echo
+  echo "Collected $(ns_fmt_utc "$now" '%Y-%m-%d %H:%M') UTC. Night ended: $ENDED."
+  [ -z "${FETCH_FAILED:-}" ] || echo "Fetch failed for: $FETCH_FAILED (checked against older local refs)."
+  echo
+  echo "## Done ($n_done)"
+  echo
+  if [ "$n_done" -gt 0 ]; then printf '%s' "$DONE"; else echo "Nothing completed."; fi
+  echo
+  echo "## Needs you ($n_needs)"
+  echo
+  if [ "$n_needs" -gt 0 ]; then printf '%s' "$NEEDS"; else echo "Nothing waiting for you."; fi
+  echo
+  echo "## Broken ($n_broken)"
+  echo
+  if [ "$n_broken" -gt 0 ]; then printf '%s' "$BROKEN"; else echo "Nothing broken."; fi
+  echo
+  echo "## Spend"
+  echo
+  echo "| | Spent (USD) | Budget (USD) |"
+  echo "|---|---:|---:|"
+  echo "| Tonight | $(ns_money "$night_usd") | ${NS_NIGHT_BUDGET_USD:-none} |"
+  echo "| This month (UTC, to date) | $(ns_money "$month_usd") | ${NS_MONTH_BUDGET_USD:-none} |"
+  for p in "${NS_R_PATH[@]}"; do
+    echo "| $(basename "$p") tonight | $(ns_money "$(ns_repo_spend "$p" "$SINCE" "$UNTIL")") | |"
+  done
+  [ "$budget_stops" -eq 0 ] || { echo; echo "The budget refused $budget_stops fire(s) tonight."; }
+  echo
+  echo "Spend is summed from the kit's cost ledgers; compare it with your provider's usage page."
+  if [ "$n_dropped" -gt 0 ]; then
+    echo
+    echo "## Resolved since the night ($n_dropped)"
+    echo
+    printf '%s\n' "$DROPPED"
+  fi
+}
+
+mkdir -p "$NS_STATE_DIR/reports" || { ns_err "cannot create $NS_STATE_DIR/reports"; exit 1; }
+REPORT=$NS_STATE_DIR/reports/$(printf '%s' "$NIGHT" | tr ':' '-').md
+render >"$REPORT"
+cat "$REPORT"
+[ -z "$OUT" ] || cp "$REPORT" "$OUT"
+
+if [ "$RUN_HOOK" = 1 ] && [ -n "$NS_REPORT_HOOK" ]; then
+  if ! sh -c "$NS_REPORT_HOOK" night-shift-report "$REPORT"; then
+    ns_err "report hook failed: $NS_REPORT_HOOK"
+    exit 1
+  fi
+fi
+exit 0

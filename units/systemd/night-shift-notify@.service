@@ -1,0 +1,10 @@
+# night-shift-notify@.service: example OnFailure= target. %i is the unit that failed.
+# Replace <notify-command> with anything that tells you, for example
+#   notify-send "Night shift" "%i failed"            (desktop notice)
+#   sh -c 'journalctl --user -u %i -n 50 | mail -s "%i failed" you@example.com'
+[Unit]
+Description=Tell the operator that %i failed
+
+[Service]
+Type=oneshot
+ExecStart=<notify-command>

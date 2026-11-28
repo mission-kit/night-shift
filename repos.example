@@ -1,0 +1,16 @@
+# repos.example: copy to ~/.config/night-shift/repos. One repo per line, fired in this order.
+#
+#   <absolute path> [class=triage|synthesis|code] [model=<id>] [max_fires=N]
+#
+# Each path is a clone that belongs to the loop (for a worktree see docs/config.md), never the checkout you edit by hand: the
+# kit refuses a dirty tree, and you must not race the agent. Mark each one as owned, once:
+#   git -C <path> config night-shift.owned true
+#
+# class picks the model from NS_MODEL_TRIAGE / NS_MODEL_SYNTHESIS / NS_MODEL_CODE and passes it as
+# --model. model= names one directly. With neither, no --model is passed and the repo's own plan
+# worker_model or roles.worker decides (the kit's precedence: flag > plan > config).
+<user-home>/night/acme-api    class=code max_fires=3
+<user-home>/night/acme-app    class=code
+<user-home>/night/acme-docs   class=synthesis max_fires=2
+<user-home>/night/acme-inbox  class=triage
+<user-home>/night/acme-infra

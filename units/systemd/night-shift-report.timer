@@ -1,0 +1,11 @@
+# night-shift-report.timer: <report-time> as HH:MM, after the window end and before you start work.
+# Enable with: systemctl --user enable --now night-shift-report.timer
+[Unit]
+Description=Send the night shift morning report
+
+[Timer]
+OnCalendar=*-*-* <report-time>:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
