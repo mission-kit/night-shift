@@ -95,7 +95,13 @@ Every key, its default, the files the scripts write and the exit codes are in
 
 ## Local model
 
-**Status: experimental, not proven.** No full night has run on a local model yet. Use it supervised.
+**Status: experimental.** One supervised fire has completed a tick on a local model; no full night has
+run yet. Use it supervised.
+
+Tested on 2026-11-29: Qwen3.8 27B (Q4 quantization, 256k context) on an integrated GPU, behind an
+Anthropic-compatible server. The fire took a trivial to-do from `pending` to `completed`: 27 turns, 58
+minutes, file written, commit merged into the pre-production branch by `/git-staging`, HANDOFF updated,
+correct result line. `claude` reported 5.10 USD for it; local mode counted 0.
 
 `NS_BILLING=local` points every fire at a model server on your own machine that speaks the Anthropic
 Messages API (Ollama does, at `http://127.0.0.1:11434`). A night then costs no API spend:
@@ -130,8 +136,7 @@ Known limits, from the first tests:
 
 - **Small models cannot do a tick.** On a real fire (2026-11-28, Ollama, `llama3.1:8b` with a 32k
   context), the model answered the tick in one turn with no tool call: it described the steps, printed
-  `LOOP_TICK_RESULT: continue` and changed nothing. A tick needs a model that follows tool calls reliably
-  over a long context; the next test is a 27B to 30B coding model.
+  `LOOP_TICK_RESULT: continue` and changed nothing. The 27B model above did the same to-do with 26 tool calls.
 - **An `ok` fire is not proof of work.** The kit recorded that empty fire as `ok` / `completed`, so the
   loop would fire the same repo again up to its cap. On a local model, check in the morning that the
   to-dos actually moved before trusting the Done section.
@@ -142,7 +147,7 @@ Known limits, from the first tests:
   stay under the server's limit.
 - **Protocol.** The server must speak the Anthropic Messages API, tool use included. A server that only
   offers the OpenAI chat API needs a translating proxy in front of it; Night Shift does not ship one.
-- **Speed.** A local tick is slower than a hosted one. Raise `NS_FIRE_WINDOW_MIN` and `NS_STALL_MIN` so
+- **Speed.** A local tick is much slower than a hosted one (58 minutes for a one-line file above). Raise `NS_FIRE_WINDOW_MIN` and `NS_STALL_MIN` so
   a slow tick is not taken for a stall.
 
 ## What runs
