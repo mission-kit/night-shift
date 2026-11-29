@@ -27,7 +27,7 @@ placed by the operator, never typed into an agent chat.
    mark each with `git -C <path> config night-shift.owned true`. Write `~/.config/night-shift/repos`.
 3. **HITL: budget ceilings.** Decide the night ceiling, the month ceiling and the per-tick cap
    (`NS_NIGHT_BUDGET_USD`, `NS_MONTH_BUDGET_USD`, `NS_TICK_BUDGET_USD`), and the billing mode
-   (`subscription` or `api-key`). Write `~/.config/night-shift/config.env` from `config.env.example`,
+   (`subscription`, `api-key`, or `local` for a model served on the operator's machine). Write `~/.config/night-shift/config.env` from `config.env.example`,
    `chmod 600`.
 4. **HITL: API key placement (operator only, api-key billing).** The operator creates the key file
    (`NS_API_KEY_FILE`, mode `600`, outside every repo) or wires a secret manager that provides

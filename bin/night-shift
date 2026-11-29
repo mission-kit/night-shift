@@ -71,7 +71,22 @@ case $NS_BILLING in
       exit 1
     fi
     ;;
-  *) ns_err "NS_BILLING must be subscription or api-key"; exit 1 ;;
+  local)
+    # A local model bills nothing, so the budgets do not apply. That makes this mode fail closed: it
+    # refuses to start unless the endpoint is set and on this machine (or vouched for explicitly).
+    if [ -z "${ANTHROPIC_BASE_URL:-}" ]; then
+      ns_err "NS_BILLING=local needs ANTHROPIC_BASE_URL (the local model server, see docs/config.md)"
+      exit 1
+    fi
+    if ! ns_is_loopback_url "$ANTHROPIC_BASE_URL" && [ "$NS_LOCAL_REMOTE_OK" != 1 ]; then
+      ns_err "NS_BILLING=local: ANTHROPIC_BASE_URL is not on 127.0.0.1, localhost or [::1]; set NS_LOCAL_REMOTE_OK=1 only if that server bills nothing"
+      exit 1
+    fi
+    # Budgets would be checked against made-up prices, and a per-tick cap would kill ticks on them.
+    NS_NIGHT_BUDGET_USD='' NS_MONTH_BUDGET_USD='' NS_TICK_BUDGET_USD=''
+    unset AGENT_KIT_CLAUDE_MAX_BUDGET_USD
+    ;;
+  *) ns_err "NS_BILLING must be subscription, api-key or local"; exit 1 ;;
 esac
 if ! command -v "$NS_AGENT_KIT" >/dev/null 2>&1; then
   ns_err "agent-kit CLI not found: $NS_AGENT_KIT (install the pinned version, see README)"
@@ -116,7 +131,11 @@ if [ "$CHECK_ONLY" = 1 ]; then
   echo "window: $(ns_fmt "$night_start" '%Y-%m-%d %H:%M') to $(ns_fmt "$night_end" '%Y-%m-%d %H:%M') (local)"
   if [ "$now" -lt "$night_end" ]; then echo "now: inside the window"; else echo "now: outside the window"; fi
   left=$(budget_left) || { ns_err "cost ledgers could not be read"; exit 1; }
-  echo "budget left for the next fire: ${left:-no budget configured} (billing: $NS_BILLING)"
+  if [ "$NS_BILLING" = local ]; then
+    echo "budget: not applied (billing: local, endpoint $(ns_endpoint_label))"
+  else
+    echo "budget left for the next fire: ${left:-no budget configured} (billing: $NS_BILLING)"
+  fi
   rc=0
   for i in "${!NS_R_PATH[@]}"; do
     p=${NS_R_PATH[$i]} m=$(ns_model_for "$i")
@@ -169,7 +188,9 @@ if [ "$now" -ge "$night_end" ]; then
 fi
 
 [ -z "$NS_TICK_BUDGET_USD" ] || export AGENT_KIT_CLAUDE_MAX_BUDGET_USD="$NS_TICK_BUDGET_USD"
-event start "repos ${#NS_R_PATH[@]}, until $(ns_fmt_utc "$night_end" %Y-%m-%dT%H:%M:%SZ), billing $NS_BILLING"
+billing_label=$NS_BILLING
+[ "$NS_BILLING" != local ] || billing_label="local ($(ns_endpoint_label)), budgets not applied"
+event start "repos ${#NS_R_PATH[@]}, until $(ns_fmt_utc "$night_end" %Y-%m-%dT%H:%M:%SZ), billing $billing_label"
 
 # --- the loop -------------------------------------------------------------------------------------
 fires_night=0 broken=0 waiting=0 stop_cause='' final=0
@@ -190,14 +211,27 @@ fire() {
   before=$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null | sort)
   base=$(ns_preprod_ref "$repo")
   [ -n "$base" ] || base=$(git -C "$repo" rev-parse --verify --quiet HEAD)
+  local fstart
+  fstart=$(ns_fmt_utc "$(ns_now)" %Y-%m-%dT%H:%M:%S)
   if [ "$NS_BILLING" = api-key ]; then
     "$NS_BIN_DIR/night-shift-key" --config "$NS_CONFIG" -- "$NS_AGENT_KIT" "${args[@]}" >"$flog" 2>&1 </dev/null
+  elif [ "$NS_BILLING" = local ]; then
+    # Local model: no key at all (the endpoint gets ANTHROPIC_AUTH_TOKEN, if you set one).
+    env -u ANTHROPIC_API_KEY -u AGENT_KIT_CLAUDE_MAX_BUDGET_USD "$NS_AGENT_KIT" "${args[@]}" >"$flog" 2>&1 </dev/null
   else
     # Subscription billing: make sure a stray ANTHROPIC_API_KEY in this environment does not switch the
     # agent to paid API billing behind your back.
     env -u ANTHROPIC_API_KEY "$NS_AGENT_KIT" "${args[@]}" >"$flog" 2>&1 </dev/null
   fi
   RC=$?
+  if [ "$NS_BILLING" = local ]; then
+    # Mark this fire's ledger lines so ns_spend skips the price claude made up for the local model.
+    local fend
+    fend=$(ns_fmt_utc "$(ns_now)" %Y-%m-%dT%H:%M:%S)
+    # The end is exclusive; a fire that took less than a second still covers its own start.
+    [ "$fend" != "$fstart" ] || fend=$(ns_fmt_utc $(($(ns_now) + 1)) %Y-%m-%dT%H:%M:%S)
+    printf '%s\t%s\t%s\n' "$(basename "$repo")" "$fstart" "$fend" >>"$NS_LOCAL_FIRES"
+  fi
   after=$(git -C "$repo" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null | sort)
   # Branches this fire created that carry commits not yet in the pre-production branch (or, without one,
   # not in the commit the fire started from). The morning report drops an item once all of them are
@@ -220,6 +254,7 @@ fire() {
       [ -n "$OUTCOME" ] || OUTCOME=broken
     fi
   fi
+  [ "$NS_BILLING" != local ] || COST=''
   log_line "$repo" "$RC" "$OUTCOME" "$COST" "$PLAN" "$TODO" "$REASON" "$branches"
 }
 

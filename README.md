@@ -93,6 +93,53 @@ Two files, both outside any repo:
 Every key, its default, the files the scripts write and the exit codes are in
 [`docs/config.md`](docs/config.md).
 
+## Local model
+
+**Status: experimental, not proven.** No full night has run on a local model yet. Use it supervised.
+
+`NS_BILLING=local` points every fire at a model server on your own machine that speaks the Anthropic
+Messages API (Ollama does, at `http://127.0.0.1:11434`). A night then costs no API spend:
+
+```sh
+NS_BILLING=local
+ANTHROPIC_BASE_URL=http://127.0.0.1:11434
+ANTHROPIC_AUTH_TOKEN=local                 # whatever the server expects; Ollama ignores it
+NS_MODEL_CODE=my-local-model               # the server's own model names, for each class you use
+ANTHROPIC_DEFAULT_HAIKU_MODEL=my-local-model
+ANTHROPIC_DEFAULT_SONNET_MODEL=my-local-model
+ANTHROPIC_DEFAULT_OPUS_MODEL=my-local-model
+CLAUDE_CODE_SUBAGENT_MODEL=my-local-model
+```
+
+What local mode changes:
+
+- **Fail closed.** The loop refuses to start without `ANTHROPIC_BASE_URL`, or when it is not on
+  `127.0.0.1`, `localhost` or `[::1]` (`NS_LOCAL_REMOTE_OK=1` allows a model server on another machine
+  that bills nothing). Fires run without `ANTHROPIC_API_KEY`.
+- **No budgets.** `claude` does not know a local model's price, so it prints a made-up one: a one-word
+  reply from an 8B model came back as about 0.017 USD. That figure lands in the kit's cost ledger. Local
+  mode passes no `--budget-remaining`, sets no per-tick cap, ignores the three budgets, logs no cost per
+  fire, and lists its fires in `local-fires.tsv` so every spend sum (the loop, `--check`, the morning
+  report) counts them as 0. The caps that still hold are the window, the fire caps and the kill switch.
+- **Model names.** `NS_MODEL_TRIAGE`, `NS_MODEL_SYNTHESIS`, `NS_MODEL_CODE` and `model=` take the names
+  the server lists (`ollama list`). The `ANTHROPIC_DEFAULT_*_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL`
+  variables cover the calls `claude` makes on its own (background tasks, subagents); without them those
+  calls ask the server for a Claude model it does not have.
+
+Known limits, from the first tests:
+
+- **Small models cannot do a tick.** `llama3.1:8b` on Ollama answered a one-word prompt with 800 tokens
+  of tool-template text. A tick needs a model that follows tool calls reliably over a long context; the
+  next test is a 27B to 30B coding model.
+- **Context length.** The `claude` system prompt and tool list are large. Ollama's default context is
+  much smaller (its runner started at 4096 tokens here), and it truncates silently; raise it
+  (`OLLAMA_CONTEXT_LENGTH`) to what the model supports. `claude` assumes a 1M-token window for a model it
+  does not know, so it will not compact before the server cuts the prompt.
+- **Protocol.** The server must speak the Anthropic Messages API, tool use included. A server that only
+  offers the OpenAI chat API needs a translating proxy in front of it; Night Shift does not ship one.
+- **Speed.** A local tick is slower than a hosted one. Raise `NS_FIRE_WINDOW_MIN` and `NS_STALL_MIN` so
+  a slow tick is not taken for a stall.
+
 ## What runs
 
 | Piece | What it does |
@@ -138,6 +185,8 @@ config) applies. There is no per-plan key in Night Shift; per plan is the plan's
   redacts it from its own logs as well.
 - **Subscription stays subscription.** With `NS_BILLING=subscription`, fires run with `ANTHROPIC_API_KEY`
   removed, so a key left in your shell does not turn a night into API spend.
+- **Local stays local.** With `NS_BILLING=local`, the loop refuses an endpoint that is not on this machine
+  unless you vouch for it, and fires run without a key (see [Local model](#local-model)).
 - **Kill switch.** `touch ~/.config/night-shift/STOP`: no further fire starts, and the key wrapper runs
   nothing. Remove the file to resume.
 - **A window that holds.** A fire starts only when its whole `--window-min` fits before the window end, so
@@ -175,7 +224,9 @@ or misconfigured (exit 1); exit 5, a repo waiting for you, is declared a success
   overlapping paths. The kit's lease covers one checkout. Night Shift avoids the problem by being linear
   (one fire at a time across all repos); a claim mechanism waits for the loop pattern to settle.
 - **Cost comes from the backend.** The ledger holds what `claude` reports; other backends record no cost,
-  and the budget then counts them as 0.
+  and the budget then counts them as 0. For a model it does not know, `claude` reports a made-up price;
+  local mode skips those lines, but a gateway to an unknown model under `subscription` or `api-key` would
+  count them.
 - **Spend outside the listed repos is invisible.** Daytime runs in other clones do not count against the
   night or month budget unless you list those clones.
 - **Daylight-saving nights** shift the window by an hour.

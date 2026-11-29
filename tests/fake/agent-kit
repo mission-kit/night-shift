@@ -2,7 +2,9 @@
 # Fake agent-kit for the tests: no network, no agent, no kit. It answers `--version` and `countdown`.
 #
 # countdown --cwd REPO [flags]:
-#   - appends one line to $FAKE_CALLS: "<repo name><TAB><args after countdown><TAB>key=set|unset"
+#   - appends one line to $FAKE_CALLS: "<repo name><TAB><args after countdown><TAB>key=set|unset<TAB>
+#     base=<ANTHROPIC_BASE_URL or unset><TAB>token=set|unset<TAB>tickcap=<AGENT_KIT_CLAUDE_MAX_BUDGET_USD or unset>"
+#     (the token value is never written, only whether it was present)
 #   - takes the first line of $FAKE_DIR/<repo name>.queue, "<exit> <cost|null> <todo|-> <reason...>"
 #     (an empty or missing queue behaves like "2 null - gate exit pending")
 #   - with FAKE_KEY_SEEN set, writes the ANTHROPIC_API_KEY it received to that file
@@ -28,7 +30,9 @@ done
 [ -n "$repo" ] || { echo "fake agent-kit: --cwd missing" >&2; exit 1; }
 name=$(basename "$repo")
 if [ -n "${ANTHROPIC_API_KEY:-}" ]; then keyset=set; else keyset=unset; fi
-printf '%s\t%s\tkey=%s\n' "$name" "$args" "$keyset" >>"$FAKE_CALLS"
+if [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]; then tokset=set; else tokset=unset; fi
+printf '%s\t%s\tkey=%s\tbase=%s\ttoken=%s\ttickcap=%s\n' "$name" "$args" "$keyset" \
+  "${ANTHROPIC_BASE_URL:-unset}" "$tokset" "${AGENT_KIT_CLAUDE_MAX_BUDGET_USD:-unset}" >>"$FAKE_CALLS"
 [ -z "${FAKE_KEY_SEEN:-}" ] || printf '%s' "${ANTHROPIC_API_KEY:-}" >"$FAKE_KEY_SEEN"
 
 queue=$FAKE_DIR/$name.queue
