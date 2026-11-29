@@ -103,7 +103,7 @@ Messages API (Ollama does, at `http://127.0.0.1:11434`). A night then costs no A
 ```sh
 NS_BILLING=local
 ANTHROPIC_BASE_URL=http://127.0.0.1:11434
-ANTHROPIC_AUTH_TOKEN=local                 # whatever the server expects; Ollama ignores it
+ANTHROPIC_AUTH_TOKEN=local                 # whatever the server expects; Ollama accepts calls without one
 NS_MODEL_CODE=my-local-model               # the server's own model names, for each class you use
 ANTHROPIC_DEFAULT_HAIKU_MODEL=my-local-model
 ANTHROPIC_DEFAULT_SONNET_MODEL=my-local-model
@@ -122,19 +122,24 @@ What local mode changes:
   fire, and lists its fires in `local-fires.tsv` so every spend sum (the loop, `--check`, the morning
   report) counts them as 0. The caps that still hold are the window, the fire caps and the kill switch.
 - **Model names.** `NS_MODEL_TRIAGE`, `NS_MODEL_SYNTHESIS`, `NS_MODEL_CODE` and `model=` take the names
-  the server lists (`ollama list`). The `ANTHROPIC_DEFAULT_*_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL`
-  variables cover the calls `claude` makes on its own (background tasks, subagents); without them those
-  calls ask the server for a Claude model it does not have.
+  the server lists (`ollama list`). `claude` resolves its own aliases (`haiku`, `sonnet`, `opus`) and
+  subagent model through `ANTHROPIC_DEFAULT_*_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL`; set them to a
+  local model so no call asks the server for a Claude model it does not serve.
 
 Known limits, from the first tests:
 
-- **Small models cannot do a tick.** `llama3.1:8b` on Ollama answered a one-word prompt with 800 tokens
-  of tool-template text. A tick needs a model that follows tool calls reliably over a long context; the
-  next test is a 27B to 30B coding model.
-- **Context length.** The `claude` system prompt and tool list are large. Ollama's default context is
-  much smaller (its runner started at 4096 tokens here), and it truncates silently; raise it
-  (`OLLAMA_CONTEXT_LENGTH`) to what the model supports. `claude` assumes a 1M-token window for a model it
-  does not know, so it will not compact before the server cuts the prompt.
+- **Small models cannot do a tick.** On a real fire (2026-11-28, Ollama, `llama3.1:8b` with a 32k
+  context), the model answered the tick in one turn with no tool call: it described the steps, printed
+  `LOOP_TICK_RESULT: continue` and changed nothing. A tick needs a model that follows tool calls reliably
+  over a long context; the next test is a 27B to 30B coding model.
+- **An `ok` fire is not proof of work.** The kit recorded that empty fire as `ok` / `completed`, so the
+  loop would fire the same repo again up to its cap. On a local model, check in the morning that the
+  to-dos actually moved before trusting the Done section.
+- **Context length.** The `claude` system prompt and tool list are large. Ollama picks a default context
+  from the memory it sees (its runner started at 4096 tokens here, with context shift on, which drops the
+  start of a longer prompt). Raise it with `OLLAMA_CONTEXT_LENGTH` or a model with `PARAMETER num_ctx`.
+  `claude` reported a 1M-token window for the unknown model, so do not count on its own compaction to
+  stay under the server's limit.
 - **Protocol.** The server must speak the Anthropic Messages API, tool use included. A server that only
   offers the OpenAI chat API needs a translating proxy in front of it; Night Shift does not ship one.
 - **Speed.** A local tick is slower than a hosted one. Raise `NS_FIRE_WINDOW_MIN` and `NS_STALL_MIN` so

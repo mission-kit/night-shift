@@ -129,6 +129,7 @@ worktree anyway, give it its own config first:
 | `lock/` | `night-shift` | Single-instance lock (a directory holding the pid). A lock whose pid is gone is taken over. |
 | `runs.tsv` | `night-shift` | One tab-separated line per fire and per start/end event: `time`, `night`, `repo`, `exit`, `outcome`, `cost_usd`, `plan`, `todo`, `reason`, `branches` (branches the fire created). `-` marks an empty field. |
 | `fires/<stamp>-<repo>-<n>.log` | `night-shift` | The full output of one fire (already redacted by the kit). |
+| `local-fires.tsv` | `night-shift` | One line per fire made with `NS_BILLING=local`: repo, start, end (UTC). Spend sums skip the ledger lines written inside those intervals. |
 | `reports/<night>.md` | `night-shift-report` | Each report. |
 
 ## Exit codes

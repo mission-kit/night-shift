@@ -21,6 +21,8 @@
 # (<repo>/.cursor/context/cost-ledger.ndjson, written by the kit): the night budget minus what was spent
 # since tonight's window start, and the month budget minus what was spent this UTC month, whichever is
 # smaller. It goes to countdown as --budget-remaining=<usd>, so the kit refuses a fire it cannot cover.
+# With NS_BILLING=local (a model served on this machine) no budget applies: the loop passes no
+# --budget-remaining, and the fires' ledger lines count as 0 (see docs/config.md, "Endpoint").
 #
 # Exit status: 0 the night ended normally; 5 at least one repo is waiting for you (gate or question) and
 # none is broken; 3 at least one repo is broken; 1 a configuration or setup error (nothing fired, or the
