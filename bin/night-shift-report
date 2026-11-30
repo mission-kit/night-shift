@@ -234,14 +234,19 @@ render() {
   echo
   echo "| | Spent (USD) | Budget (USD) |"
   echo "|---|---:|---:|"
-  echo "| Tonight | $(ns_money "$night_usd") | ${NS_NIGHT_BUDGET_USD:-none} |"
-  echo "| This month (UTC, to date) | $(ns_money "$month_usd") | ${NS_MONTH_BUDGET_USD:-none} |"
+  local nb=${NS_NIGHT_BUDGET_USD:-none} mb=${NS_MONTH_BUDGET_USD:-none}
+  [ "$NS_BILLING" != local ] || nb='not applied' mb='not applied'
+  echo "| Tonight | $(ns_money "$night_usd") | $nb |"
+  echo "| This month (UTC, to date) | $(ns_money "$month_usd") | $mb |"
   for p in "${NS_R_PATH[@]}"; do
     echo "| $(basename "$p") tonight | $(ns_money "$(ns_repo_spend "$p" "$SINCE" "$UNTIL")") | |"
   done
   [ "$budget_stops" -eq 0 ] || { echo; echo "The budget refused $budget_stops fire(s) tonight."; }
   echo
   echo "Spend is summed from the kit's cost ledgers; compare it with your provider's usage page."
+  if [ "$NS_BILLING" = local ]; then
+    echo "Billing is local: fires on the local model count as 0, and the budgets above are not applied to them."
+  fi
   if [ "$n_dropped" -gt 0 ]; then
     echo
     echo "## Resolved since the night ($n_dropped)"

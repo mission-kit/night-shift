@@ -45,7 +45,7 @@ On a daylight-saving change night the window is off by the shift (one hour).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `NS_BILLING` | `subscription` | `subscription`: fires run with `ANTHROPIC_API_KEY` removed from their environment, so a stray key cannot switch the agent to paid API billing. `api-key`: every fire goes through `bin/night-shift-key`, which injects the key into that fire only. `api-key` requires at least one of the two budgets below. |
+| `NS_BILLING` | `subscription` | `subscription`: fires run with `ANTHROPIC_API_KEY` removed from their environment, so a stray key cannot switch the agent to paid API billing. `api-key`: every fire goes through `bin/night-shift-key`, which injects the key into that fire only. `api-key` requires at least one of the two budgets below. `local`: a model served on your own machine (see "Endpoint" below); fires run without `ANTHROPIC_API_KEY` or a per-tick cap, no `--budget-remaining` is passed, the three budgets are ignored and the fires' ledger lines count as 0 (claude prints a made-up price for a model it does not know). Refuses to start without `ANTHROPIC_BASE_URL` on `127.0.0.1`, `localhost` or `[::1]`. |
 | `NS_API_KEY_FILE` | empty | File holding the API key (first line). Must be a regular file you own with mode exactly `600`. Empty: `night-shift-key` uses an `ANTHROPIC_API_KEY` already in its environment, else refuses. |
 | `NS_KILL_SWITCH` | `~/.config/night-shift/STOP` | While this file exists, the loop fires nothing and `night-shift-key` runs nothing (exit 10). `touch` it to stop at once. |
 | `NS_NIGHT_BUDGET_USD` | empty | Ceiling for tonight: spend summed from the cost ledgers since the window start. |
@@ -61,6 +61,23 @@ set, no `--budget-remaining` is passed.
 The ledgers are `<repo>/.cursor/context/cost-ledger.ndjson` in each listed repo, written by the kit on
 every fire. Spend in a repo that is not on the list (a daytime clone, another machine) is not counted,
 so leave headroom or list those clones too.
+
+### Endpoint
+
+The config file is sourced, not exported. These keys are the exception: when set, the loop exports them
+to every fire, so a gateway or local model server written here reaches `claude`. Unset, `claude` talks to
+Anthropic.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ANTHROPIC_BASE_URL` | empty | Anthropic-protocol endpoint (gateway or local model server). Required with `NS_BILLING=local`. The kit redacts it from its logs; the run log names it only when it is loopback. |
+| `ANTHROPIC_AUTH_TOKEN` | empty | Sent as `Authorization: Bearer`. Never printed by the loop or the kit. |
+| `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL` | empty | Model names `claude` uses for its aliases, background calls and subagents. With a local server, set them to a model it serves, or those calls ask it for a Claude model it does not have. |
+| `NS_LOCAL_REMOTE_OK` | `0` | `1` lets `NS_BILLING=local` use an endpoint that is not loopback (a model server on another machine). Set it only when that server bills nothing: local mode applies no budget. |
+
+Local fires are listed in `~/.local/state/night-shift/local-fires.tsv` (repo, start, end). The spend sums
+skip the ledger lines those fires wrote, so switching back to `api-key` later in the month does not
+count money that was never spent.
 
 ### Model per task class
 
@@ -112,6 +129,7 @@ worktree anyway, give it its own config first:
 | `lock/` | `night-shift` | Single-instance lock (a directory holding the pid). A lock whose pid is gone is taken over. |
 | `runs.tsv` | `night-shift` | One tab-separated line per fire and per start/end event: `time`, `night`, `repo`, `exit`, `outcome`, `cost_usd`, `plan`, `todo`, `reason`, `branches` (branches the fire created). `-` marks an empty field. |
 | `fires/<stamp>-<repo>-<n>.log` | `night-shift` | The full output of one fire (already redacted by the kit). |
+| `local-fires.tsv` | `night-shift` | One line per fire made with `NS_BILLING=local`: repo, start, end (UTC). Spend sums skip the ledger lines written inside those intervals. |
 | `reports/<night>.md` | `night-shift-report` | Each report. |
 
 ## Exit codes

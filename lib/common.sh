@@ -85,8 +85,43 @@ ns_load_config() {
   NS_REPORT_FETCH=${NS_REPORT_FETCH:-0}
   NS_REPORT_FILE=${NS_REPORT_FILE:-}
   NS_REPORT_HOOK=${NS_REPORT_HOOK:-}
+  NS_LOCAL_REMOTE_OK=${NS_LOCAL_REMOTE_OK:-0}
   NS_RUN_LOG=$NS_STATE_DIR/runs.tsv
+  NS_LOCAL_FIRES=$NS_STATE_DIR/local-fires.tsv
+  ns_export_gateway
   return 0
+}
+
+# Endpoint and model-name variables the claude CLI reads. The config file is sourced, not exported, so a
+# value set there would never reach a fire; ns_export_gateway exports the ones that are set.
+NS_GATEWAY_VARS='ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL CLAUDE_CODE_SUBAGENT_MODEL'
+ns_export_gateway() {
+  local v
+  for v in $NS_GATEWAY_VARS; do
+    if [ -n "$(eval "printf '%s' \"\${$v:-}\"")" ]; then export "${v?}"; fi
+  done
+}
+
+# ns_endpoint_label: host:port of ANTHROPIC_BASE_URL when it is loopback, else "remote endpoint" (a remote
+# address is kept out of the run log, like the kit keeps it out of its own logs).
+ns_endpoint_label() {
+  if ns_is_loopback_url "${ANTHROPIC_BASE_URL:-}"; then
+    local hp=${ANTHROPIC_BASE_URL#*://}
+    echo "${hp%%/*}"
+  else
+    echo "remote endpoint"
+  fi
+}
+
+# ns_is_loopback_url URL: true when URL is http(s) on 127.0.0.1, localhost or [::1], with any port and path.
+ns_is_loopback_url() {
+  local rest=${1#http://}
+  [ "$rest" != "$1" ] || rest=${1#https://}
+  [ "$rest" != "$1" ] || return 1
+  case $rest in
+    127.0.0.1 | 127.0.0.1[:/]* | localhost | localhost[:/]* | '[::1]' | '[::1]'[:/]*) return 0 ;;
+  esac
+  return 1
 }
 
 ns_is_uint() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
@@ -163,6 +198,8 @@ ns_model_for() {
 # ns_spend SINCE UNTIL MONTH: prints "<night total> <month total>" in USD, summed over the cost ledgers of
 # every listed repo. SINCE and UNTIL are UTC stamps (YYYY-MM-DDTHH:MM:SS, UNTIL may be empty for "now");
 # MONTH is YYYY-MM (UTC). Lines that are not JSON objects are skipped; a null cost counts as 0.
+# Lines written by a fire on a local model (see NS_JQ_LOCAL) are skipped too: claude prints a made-up
+# price for a model it does not know, and that money was never spent.
 ns_spend() {
   local files=() p f
   for p in "${NS_R_PATH[@]}"; do
@@ -173,22 +210,37 @@ ns_spend() {
     echo "0 0"
     return 0
   fi
-  jq -rRn --arg since "$1" --arg until "$2" --arg month "$3" '
-    [inputs | fromjson? | select(type == "object")] as $l
+  jq -rRn --arg since "$1" --arg until "$2" --arg month "$3" --rawfile lf "$(ns_local_fires_file)" "$NS_JQ_LOCAL"'
+    [inputs | fromjson? | select(type == "object") | select(local_fire | not)] as $l
     | ($l | map(select((.at // "") >= $since and ($until == "" or (.at // "") < $until))
                 | (.cost_usd // 0) | numbers) | add // 0) as $night
     | ($l | map(select((.at // "") | startswith($month)) | (.cost_usd // 0) | numbers) | add // 0) as $mon
     | "\($night) \($mon)"' "${files[@]}"
 }
 
-# ns_repo_spend REPO SINCE UNTIL: USD spent by one repo in the window.
+# ns_repo_spend REPO SINCE UNTIL: USD spent by one repo in the window (local-model fires skipped).
 ns_repo_spend() {
   local f=$1/.cursor/context/cost-ledger.ndjson
   [ -f "$f" ] || { echo 0; return 0; }
-  jq -rRn --arg since "$2" --arg until "$3" '
-    [inputs | fromjson? | select(type == "object")
+  jq -rRn --arg since "$2" --arg until "$3" --rawfile lf "$(ns_local_fires_file)" "$NS_JQ_LOCAL"'
+    [inputs | fromjson? | select(type == "object") | select(local_fire | not)
      | select((.at // "") >= $since and ($until == "" or (.at // "") < $until))
      | (.cost_usd // 0) | numbers] | add // 0' "$f"
+}
+
+# NS_LOCAL_FIRES ($NS_STATE_DIR/local-fires.tsv) holds one line per fire made with NS_BILLING=local:
+# "<repo basename>\t<start>\t<end>", UTC stamps YYYY-MM-DDTHH:MM:SS. A ledger line belongs to such a fire
+# when its repo matches and the first 19 characters of its "at" fall in [start, end). The kit stamps "at"
+# when the fire begins, so the end is exclusive: the next fire may start in the second this one ended.
+# shellcheck disable=SC2016
+NS_JQ_LOCAL='
+  ($lf | split("\n") | map(select(length > 0) | split("\t") | select(length == 3))) as $fires
+  | def local_fire: (.repo // "") as $r | ((.at // "") | .[0:19]) as $a
+      | any($fires[]; .[0] == $r and .[1] <= $a and $a < .[2]);
+'
+# ns_local_fires_file: NS_LOCAL_FIRES when it exists, else /dev/null, so jq always gets a readable file.
+ns_local_fires_file() {
+  if [ -f "${NS_LOCAL_FIRES:-}" ]; then echo "$NS_LOCAL_FIRES"; else echo /dev/null; fi
 }
 
 # ns_preprod_ref REPO: the ref merges are checked against: origin/<NS_PREPROD_BRANCH> when it exists, else
