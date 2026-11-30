@@ -132,6 +132,11 @@ What local mode changes:
   subagent model through `ANTHROPIC_DEFAULT_*_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL`; set them to a
   local model so no call asks the server for a Claude model it does not serve.
 
+Coming next: the kit's own `local` backend (in development, not in a release yet) drives a local model
+without `claude` in between and reports no cost by construction. Early runs of the same tick on the same
+model took minutes instead of an hour. Once it ships in a kit version this recipe pins, it should replace
+the gateway route described here.
+
 Known limits, from the first tests:
 
 - **Small models cannot do a tick.** On a real fire (2026-11-28, Ollama, `llama3.1:8b` with a 32k
