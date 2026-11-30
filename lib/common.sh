@@ -103,25 +103,42 @@ ns_export_gateway() {
 }
 
 # ns_endpoint_label: host:port of ANTHROPIC_BASE_URL when it is loopback, else "remote endpoint" (a remote
-# address is kept out of the run log, like the kit keeps it out of its own logs).
+# address is kept out of the run log, like the kit keeps it out of its own logs). A loopback URL has no
+# userinfo (ns_is_loopback_url refuses one), so the label never carries a user name or password.
 ns_endpoint_label() {
   if ns_is_loopback_url "${ANTHROPIC_BASE_URL:-}"; then
-    local hp=${ANTHROPIC_BASE_URL#*://}
-    echo "${hp%%/*}"
+    local auth=${ANTHROPIC_BASE_URL#*://}
+    echo "${auth%%/*}"
   else
     echo "remote endpoint"
   fi
 }
 
-# ns_is_loopback_url URL: true when URL is http(s) on 127.0.0.1, localhost or [::1], with any port and path.
+# ns_is_loopback_url URL: true when URL is http(s) on 127.0.0.1, localhost or [::1], with an optional
+# numeric port, then the end of the URL or a path. Scheme and host match in any case. The authority (from
+# "://" to the first "/") must be exactly that host and port: userinfo ("@", also percent-encoded), a
+# trailing dot, a longer host name, a non-numeric or empty port, or a "?" or "#" right after the host are
+# all refused. Parsed without command substitution, so a trailing newline is not silently dropped.
 ns_is_loopback_url() {
-  local rest=${1#http://}
-  [ "$rest" != "$1" ] || rest=${1#https://}
-  [ "$rest" != "$1" ] || return 1
-  case $rest in
-    127.0.0.1 | 127.0.0.1[:/]* | localhost | localhost[:/]* | '[::1]' | '[::1]'[:/]*) return 0 ;;
+  local auth host port
+  case $1 in
+    [Hh][Tt][Tt][Pp]://* | [Hh][Tt][Tt][Pp][Ss]://*) ;;
+    *) return 1 ;;
   esac
-  return 1
+  auth=${1#*://}
+  auth=${auth%%/*}
+  case $auth in
+    '[::1]'*) host='[::1]' ;;
+    *) host=${auth%%:*} ;;
+  esac
+  port=${auth#"$host"}
+  case $host in
+    127.0.0.1 | [Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt] | '[::1]') ;;
+    *) return 1 ;;
+  esac
+  [ -n "$port" ] || return 0
+  case $port in :*) ;; *) return 1 ;; esac
+  ns_is_uint "${port#:}"
 }
 
 ns_is_uint() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
@@ -197,7 +214,7 @@ ns_model_for() {
 
 # ns_spend SINCE UNTIL MONTH: prints "<night total> <month total>" in USD, summed over the cost ledgers of
 # every listed repo. SINCE and UNTIL are UTC stamps (YYYY-MM-DDTHH:MM:SS, UNTIL may be empty for "now");
-# MONTH is YYYY-MM (UTC). Lines that are not JSON objects are skipped; a null cost counts as 0.
+# MONTH is YYYY-MM (UTC). Lines that are not JSON objects are skipped. Each line counts at NS_JQ_COST.
 # Lines written by a fire on a local model (see NS_JQ_LOCAL) are skipped too: claude prints a made-up
 # price for a model it does not know, and that money was never spent.
 ns_spend() {
@@ -210,11 +227,11 @@ ns_spend() {
     echo "0 0"
     return 0
   fi
-  jq -rRn --arg since "$1" --arg until "$2" --arg month "$3" --rawfile lf "$(ns_local_fires_file)" "$NS_JQ_LOCAL"'
+  jq -rRn --arg since "$1" --arg until "$2" --arg month "$3" --rawfile lf "$(ns_local_fires_file)" "$NS_JQ_LOCAL$NS_JQ_COST"'
     [inputs | fromjson? | select(type == "object") | select(local_fire | not)] as $l
     | ($l | map(select((.at // "") >= $since and ($until == "" or (.at // "") < $until))
-                | (.cost_usd // 0) | numbers) | add // 0) as $night
-    | ($l | map(select((.at // "") | startswith($month)) | (.cost_usd // 0) | numbers) | add // 0) as $mon
+                | line_cost) | add // 0) as $night
+    | ($l | map(select((.at // "") | startswith($month)) | line_cost) | add // 0) as $mon
     | "\($night) \($mon)"' "${files[@]}"
 }
 
@@ -222,10 +239,28 @@ ns_spend() {
 ns_repo_spend() {
   local f=$1/.cursor/context/cost-ledger.ndjson
   [ -f "$f" ] || { echo 0; return 0; }
-  jq -rRn --arg since "$2" --arg until "$3" --rawfile lf "$(ns_local_fires_file)" "$NS_JQ_LOCAL"'
+  jq -rRn --arg since "$2" --arg until "$3" --rawfile lf "$(ns_local_fires_file)" "$NS_JQ_LOCAL$NS_JQ_COST"'
     [inputs | fromjson? | select(type == "object") | select(local_fire | not)
      | select((.at // "") >= $since and ($until == "" or (.at // "") < $until))
-     | (.cost_usd // 0) | numbers] | add // 0' "$f"
+     | line_cost] | add // 0' "$f"
+}
+
+# ns_unpriced SINCE UNTIL: how many ledger lines in the window, across the listed repos, have cost_basis
+# "unknown" (claude could not price the model). Local-model fires are not counted.
+ns_unpriced() {
+  local files=() p f
+  for p in "${NS_R_PATH[@]}"; do
+    f=$p/.cursor/context/cost-ledger.ndjson
+    [ -f "$f" ] && files+=("$f")
+  done
+  if [ ${#files[@]} -eq 0 ]; then
+    echo 0
+    return 0
+  fi
+  jq -rRn --arg since "$1" --arg until "$2" --rawfile lf "$(ns_local_fires_file)" "$NS_JQ_LOCAL"'
+    [inputs | fromjson? | select(type == "object") | select(local_fire | not)
+     | select((.at // "") >= $since and ($until == "" or (.at // "") < $until))
+     | select(.cost_basis == "unknown")] | length' "${files[@]}"
 }
 
 # NS_LOCAL_FIRES ($NS_STATE_DIR/local-fires.tsv) holds one line per fire made with NS_BILLING=local:
@@ -237,6 +272,15 @@ NS_JQ_LOCAL='
   ($lf | split("\n") | map(select(length > 0) | split("\t") | select(length == 3))) as $fires
   | def local_fire: (.repo // "") as $r | ((.at // "") | .[0:19]) as $a
       | any($fires[]; .[0] == $r and .[1] <= $a and $a < .[2]);
+'
+# NS_JQ_COST defines line_cost, what one ledger line (or result line) counts against a budget:
+# cost_usd_reported when it is a number, else cost_usd, else 0. Since kit 6.26.0 a fire on a model claude
+# cannot price records cost_usd null, cost_usd_reported (the figure claude printed) and cost_basis
+# "unknown"; counting cost_usd_reported fails closed for a paid model claude does not know. Older lines
+# only have cost_usd. Fires on a local model are skipped before this (local_fire), so they still count 0.
+# shellcheck disable=SC2016
+NS_JQ_COST='
+  def line_cost: (.cost_usd_reported | numbers) // (.cost_usd | numbers) // 0;
 '
 # ns_local_fires_file: NS_LOCAL_FIRES when it exists, else /dev/null, so jq always gets a readable file.
 ns_local_fires_file() {

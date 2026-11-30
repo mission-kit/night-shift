@@ -211,6 +211,7 @@ done <<<"$LAST"
 
 spend=$(ns_spend "$SINCE" "$UNTIL" "$MONTH") || { ns_err "cost ledgers could not be read"; exit 1; }
 night_usd=${spend%% *} month_usd=${spend##* }
+unpriced=$(ns_unpriced "$SINCE" "$UNTIL") || { ns_err "cost ledgers could not be read"; exit 1; }
 
 render() {
   echo "# Night shift report: $NIGHT"
@@ -244,6 +245,9 @@ render() {
   [ "$budget_stops" -eq 0 ] || { echo; echo "The budget refused $budget_stops fire(s) tonight."; }
   echo
   echo "Spend is summed from the kit's cost ledgers; compare it with your provider's usage page."
+  if [ "$unpriced" -gt 0 ]; then
+    echo "$unpriced fire(s) tonight used a model claude could not price (cost basis unknown): they count at the figure claude reported, which may differ from your bill."
+  fi
   if [ "$NS_BILLING" = local ]; then
     echo "Billing is local: fires on the local model count as 0, and the budgets above are not applied to them."
   fi
