@@ -121,12 +121,16 @@ What local mode changes:
 
 - **Fail closed.** The loop refuses to start without `ANTHROPIC_BASE_URL`, or when it is not on
   `127.0.0.1`, `localhost` or `[::1]` (`NS_LOCAL_REMOTE_OK=1` allows a model server on another machine
-  that bills nothing). Fires run without `ANTHROPIC_API_KEY`.
+  that bills nothing). The host must be exactly one of those three, with an optional numeric port: a URL
+  with a user name or `@` in its host part counts as remote. Fires run without `ANTHROPIC_API_KEY`.
 - **No budgets.** `claude` does not know a local model's price, so it prints a made-up one: a one-word
   reply from an 8B model came back as about 0.017 USD. That figure lands in the kit's cost ledger. Local
   mode passes no `--budget-remaining`, sets no per-tick cap, ignores the three budgets, logs no cost per
   fire, and lists its fires in `local-fires.tsv` so every spend sum (the loop, `--check`, the morning
   report) counts them as 0. The caps that still hold are the window, the fire caps and the kill switch.
+  Outside local mode the sums fail closed instead: a fire on a model `claude` cannot price (kit 6.26.0
+  and later record `cost_usd: null` with `cost_usd_reported` and `cost_basis: "unknown"`) counts at the
+  figure `claude` reported.
 - **Model names.** `NS_MODEL_TRIAGE`, `NS_MODEL_SYNTHESIS`, `NS_MODEL_CODE` and `model=` take the names
   the server lists (`ollama list`). `claude` resolves its own aliases (`haiku`, `sonnet`, `opus`) and
   subagent model through `ANTHROPIC_DEFAULT_*_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL`; set them to a
@@ -240,8 +244,8 @@ or misconfigured (exit 1); exit 5, a repo waiting for you, is declared a success
   (one fire at a time across all repos); a claim mechanism waits for the loop pattern to settle.
 - **Cost comes from the backend.** The ledger holds what `claude` reports; other backends record no cost,
   and the budget then counts them as 0. For a model it does not know, `claude` reports a made-up price;
-  local mode skips those lines, but a gateway to an unknown model under `subscription` or `api-key` would
-  count them.
+  local mode skips those lines, while under `subscription` or `api-key` they count at that figure, which
+  can be above or below the real bill.
 - **Spend outside the listed repos is invisible.** Daytime runs in other clones do not count against the
   night or month budget unless you list those clones.
 - **Daylight-saving nights** shift the window by an hour.

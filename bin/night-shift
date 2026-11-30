@@ -81,7 +81,7 @@ case $NS_BILLING in
       exit 1
     fi
     if ! ns_is_loopback_url "$ANTHROPIC_BASE_URL" && [ "$NS_LOCAL_REMOTE_OK" != 1 ]; then
-      ns_err "NS_BILLING=local: ANTHROPIC_BASE_URL is not on 127.0.0.1, localhost or [::1]; set NS_LOCAL_REMOTE_OK=1 only if that server bills nothing"
+      ns_err "NS_BILLING=local: ANTHROPIC_BASE_URL is not on 127.0.0.1, localhost or [::1] with an optional numeric port (a URL with userinfo counts as remote); set NS_LOCAL_REMOTE_OK=1 only if that server bills nothing"
       exit 1
     fi
     # Budgets would be checked against made-up prices, and a per-tick cap would kill ticks on them.
@@ -248,8 +248,10 @@ fire() {
   res=$(grep '^AGENT_KIT_RESULT ' "$flog" | tail -n 1)
   if [ -n "$res" ]; then
     json=${res#AGENT_KIT_RESULT }
+    # The cost follows the budget's rule (NS_JQ_COST in lib/common.sh): cost_usd_reported when it is a
+    # number (kit 6.26.0 and later, also for a model claude could not price), else cost_usd.
     if fields=$(printf '%s' "$json" | jq -r '
-        [.outcome, .reason, .plan, .todo, .cost_usd]
+        [.outcome, .reason, .plan, .todo, ((.cost_usd_reported | numbers) // .cost_usd)]
         | map(if . == null then "" else tostring | gsub("[\t\r\n\u001f]"; " ") end)
         | join("\u001f")' 2>/dev/null); then
       IFS=$'\x1f' read -r OUTCOME REASON PLAN TODO COST <<<"$fields"
