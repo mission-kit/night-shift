@@ -40,6 +40,46 @@ Each line is one `agent-kit countdown --cwd <repo> --backend claude ...` fire. T
 work, the git work and the gate handling, under its own one-tick contract (it never runs `/git-prod`).
 Night Shift only decides which repo fires next and when to stop.
 
+### What the morning report shows
+
+The report is collected when you read it. It re-checks open items against the local plan, HANDOFF and
+gate state, so work you resolved overnight disappears instead of staying on the list. This is real
+output from the `tests/test_report.sh` fixtures, using the same fake `acme-app` and `acme-api` repos:
+
+```text
+# Night shift report: 2026-11-27T23:00:00Z
+
+Collected 2026-11-28 01:00 UTC. Night ended: all repos visited; 4 fires.
+
+## Done (2)
+
+- `acme-app`, plan `poc.plan.md`, to-do `k1`, $1.25
+- `acme-app`, plan `poc.plan.md`, to-do `k2`, $0.75
+
+## Needs you (1)
+
+- `acme-app`, to-do `k3` (`poc.plan.md`): agent requested stop: which database? (exit 5)
+
+## Broken (1)
+
+- `acme-api`, to-do `k9` (`poc.plan.md`): make-branch:fix/flaky-test Circuit's Dead: job exited with code 1 (exit 3)
+
+## Spend
+
+| | Spent (USD) | Budget (USD) |
+|---|---:|---:|
+| Tonight | 2.50 | 20 |
+| This month (UTC, to date) | 2.50 | 200 |
+| acme-app tonight | 2.40 | |
+| acme-api tonight | 0.10 | |
+
+Spend is summed from the kit's cost ledgers; compare it with your provider's usage page.
+```
+
+- **Done** lists successful fires and their cost; **Needs you** holds questions and pending gates.
+- **Broken** lists failures and missing or invalid repo state, with the exit code and reason.
+- **Spend** summarises tonight, the month to date and each listed repo against the configured budgets.
+
 ## Requirements
 
 - Linux or macOS.
