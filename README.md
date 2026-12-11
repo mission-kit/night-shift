@@ -181,6 +181,10 @@ without `claude` in between and reports no cost by construction. Early runs of t
 model took minutes instead of an hour. Once it ships in a kit version this recipe pins, it should replace
 the gateway route described here.
 
+For security work, the sibling recipe [local-recipes](https://github.com/mission-kit/local-recipes)
+serves an abliterated Qwen4 35B-A3B that answers what hosted models decline, with measured memory
+budgets.
+
 Known limits, from the first tests:
 
 - **Small models cannot do a tick.** On a real fire (2026-11-28, Ollama, `llama3.1:8b` with a 32k
