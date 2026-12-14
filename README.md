@@ -1,6 +1,8 @@
-# Night Shift
+<p align="center">
+  <img src="assets/readme-banner.png" alt="Night Shift: go to sleep with a backlog, wake up to green PRs and a morning report. A pull request with all checks passed next to the morning report email." width="100%">
+</p>
 
-<img src="assets/logo.svg" alt="Mission Kit logo" width="96" align="right">
+# Night Shift
 
 **A Mission Kit recipe.** An unattended night of plan ticks across several repos: one fire at a time, in
 the order you choose, inside a time window and a budget, with a morning report that shows only what is
