@@ -87,7 +87,7 @@ Spend is summed from the kit's cost ledgers; compare it with your provider's usa
 - `gh` or `glab`, authenticated, in the environment the timer runs in: the kit's ticks use them to open
   pull or merge requests.
 - The `claude` CLI, logged in (subscription) or with an API key (see Guards).
-- The Mission Kit CLI, pinned: `npm install -g @dadado/agent-kit-cli@6.25.0`, installed in each repo with
+- The Mission Kit CLI, pinned: `npm install -g @dadado/agent-kit-cli@6.31.1`, installed in each repo with
   `agent-kit install --claude`, and an active plan in each repo (for example from `/start-project`) so the
   ticks have work.
 
@@ -305,7 +305,7 @@ Mission Kit is the agent harness this recipe drives: each fire is `agent-kit cou
 gates, HANDOFF and cost ledger are the kit's. Install it at the pinned version:
 
 ```sh
-npm install -g @dadado/agent-kit-cli@6.25.0
+npm install -g @dadado/agent-kit-cli@6.31.1
 agent-kit install --claude      # in each repo the loop owns
 ```
 

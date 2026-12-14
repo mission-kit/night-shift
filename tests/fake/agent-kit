@@ -18,7 +18,7 @@
 #   - prints some job output, then the AGENT_KIT_RESULT line, and exits with the scripted code
 set -u
 if [ "${1:-}" = --version ]; then
-  echo "${FAKE_KIT_VERSION:-6.25.0}"
+  echo "${FAKE_KIT_VERSION:-6.31.1}"
   exit 0
 fi
 [ "${1:-}" = countdown ] || { echo "fake agent-kit: only countdown is faked" >&2; exit 1; }
