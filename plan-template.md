@@ -11,14 +11,14 @@ that needs a human. Replace the `<placeholders>` or let the agent ask for them.
 `<night budget>` USD per night and `<month budget>` USD per month, with a morning report at
 `<report-time>`.
 
-**Constraints:** the kit is pinned at `@dadado/agent-kit-cli@6.31.1`. The operating system timer starts the
+**Constraints:** the kit is pinned at `@dadado/agent-kit-cli@6.33.0`. The operating system timer starts the
 loop; nothing schedules it from inside an agent. No step pushes, merges or runs `/git-prod`. Secrets are
 placed by the operator, never typed into an agent chat.
 
 **To-dos:**
 
 1. **Prerequisites.** Check `bash`, `git`, `jq`, `gh` or `glab` (authenticated), `claude` and
-   `agent-kit --version` (must print `6.31.1`) on the machine that will run the nights. Clone
+   `agent-kit --version` (must print `6.33.0`) on the machine that will run the nights. Clone
    `mission-kit/night-shift` and run `bash tests/run.sh`.
 2. **HITL: which repos, and which clones the loop owns.** List the repos and their order. For each, decide
    the dedicated clone path (prefer clones to worktrees; never a checkout someone edits by hand), its class
