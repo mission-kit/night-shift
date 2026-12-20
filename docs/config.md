@@ -19,7 +19,7 @@ otherwise). Keep it `chmod 600`, outside any repo.
 |---|---|---|
 | `NS_REPOS_FILE` | `~/.config/night-shift/repos` | The repos list (below). |
 | `NS_AGENT_KIT` | `agent-kit` | The Mission Kit CLI: a name on `PATH` or an absolute path. |
-| `NS_KIT_VERSION` | empty | When set, the loop refuses to start unless `agent-kit --version` contains it. Set it to the version you installed (`6.31.1`), so an upgrade is a decision, not a surprise. |
+| `NS_KIT_VERSION` | empty | When set, the loop refuses to start unless `agent-kit --version` contains it. Set it to the version you installed (`6.33.0`), so an upgrade is a decision, not a surprise. |
 | `NS_BACKEND` | `claude` | Passed as `countdown --backend`. The budget only works with a backend that reports cost (today `claude`); others record `cost_usd: null`, counted as 0. |
 
 ### The window
