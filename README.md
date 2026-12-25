@@ -256,6 +256,9 @@ config) applies. There is no per-plan key in Night Shift; per plan is the plan's
   nothing. Remove the file to resume.
 - **A window that holds.** A fire starts only when its whole `--window-min` fits before the window end, so
   the night never kills a tick halfway.
+- **A busy machine can wait.** Set `NS_HOLD_HOOK` to a command of yours that says whether the machine is
+  free; the loop asks it before every fire and waits while it says no (see
+  [`docs/config.md`](docs/config.md#waiting-for-a-free-machine)).
 - **Headless permissions.** The kit runs `claude -p` ticks with permissions bypassed and prompts denied (its
   documented headless mode). Only list repos whose plans and code you have reviewed.
 

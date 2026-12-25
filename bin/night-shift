@@ -17,6 +17,10 @@
 # The night ends at the window end (a fire only starts when its whole --window-min fits before it), at
 # NS_MAX_FIRES_NIGHT fires, when the budget left is 0 or less, or when the kill switch file exists.
 #
+# With NS_HOLD_HOOK set, that command is asked before every fire whether the machine is free: exit 0 fires,
+# exit 1 waits and asks again every NS_HOLD_POLL_S seconds, anything else ends the night as broken. The
+# window end and the kill switch still hold during a wait (see docs/config.md, "Waiting for a free machine").
+#
 # Before each fire the budget left is computed from the cost ledgers of every listed repo
 # (<repo>/.cursor/context/cost-ledger.ndjson, written by the kit): the night budget minus what was spent
 # since tonight's window start, and the month budget minus what was spent this UTC month, whichever is
@@ -25,7 +29,7 @@
 # --budget-remaining, and the fires' ledger lines count as 0 (see docs/config.md, "Endpoint").
 #
 # Exit status: 0 the night ended normally; 5 at least one repo is waiting for you (gate or question) and
-# none is broken; 3 at least one repo is broken; 1 a configuration or setup error (nothing fired, or the
+# none is broken; 3 at least one repo is broken, or the hold hook failed; 1 a configuration or setup error (nothing fired, or the
 # key wrapper refused). Each fire is one line in $NS_STATE_DIR/runs.tsv; the full output of each fire is
 # in $NS_STATE_DIR/fires/.
 set -u
@@ -53,7 +57,7 @@ command -v jq >/dev/null 2>&1 || { ns_err "jq is required (it reads the kit's co
 ns_read_repos || exit 1
 
 # --- validate the configuration -------------------------------------------------------------------
-for v in NS_FIRE_WINDOW_MIN NS_STALL_MIN NS_MAX_FIRES_REPO NS_MAX_FIRES_NIGHT NS_PASSES NS_FIRE_LOG_DAYS; do
+for v in NS_FIRE_WINDOW_MIN NS_STALL_MIN NS_MAX_FIRES_REPO NS_MAX_FIRES_NIGHT NS_PASSES NS_FIRE_LOG_DAYS NS_HOLD_POLL_S NS_HOLD_TIMEOUT_S; do
   eval "val=\${$v}"
   ns_is_uint "$val" && [ "$val" -gt 0 ] || { ns_err "$v must be a positive integer"; exit 1; }
 done
@@ -128,6 +132,9 @@ budget_left() {
   }'
 }
 
+trap ns_hold_cleanup EXIT
+trap 'exit 143' TERM INT HUP
+
 if [ "$CHECK_ONLY" = 1 ]; then
   echo "night-shift $NS_VERSION: config $NS_CONFIG"
   echo "window: $(ns_fmt "$night_start" '%Y-%m-%d %H:%M') to $(ns_fmt "$night_end" '%Y-%m-%d %H:%M') (local)"
@@ -139,6 +146,17 @@ if [ "$CHECK_ONLY" = 1 ]; then
     echo "budget left for the next fire: ${left:-no budget configured} (billing: $NS_BILLING)"
   fi
   rc=0
+  if [ -z "$NS_HOLD_HOOK" ]; then
+    echo "hold hook: not set, fires never wait"
+  else
+    ns_hold_ask "$NS_HOLD_TIMEOUT_S"
+    case $HOLD_ANSWER in
+      free) echo "hold hook: free, a fire could start now" ;;
+      hold) echo "hold hook: a fire would wait now: $HOLD_REASON" ;;
+      timeout) echo "hold hook: NO ANSWER, a fire would wait now: $HOLD_REASON"; rc=1 ;;
+      *) echo "hold hook: ERROR, the night would end as broken: $HOLD_REASON"; rc=1 ;;
+    esac
+  fi
   for i in "${!NS_R_PATH[@]}"; do
     p=${NS_R_PATH[$i]} m=$(ns_model_for "$i")
     if [ ! -d "$p" ] || ! git -C "$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -169,8 +187,7 @@ take_lock() {
   rm -rf "$LOCK" && mkdir "$LOCK" 2>/dev/null && echo $$ >"$LOCK/pid"
 }
 take_lock || exit 0
-trap 'rm -rf "$LOCK"' EXIT
-trap 'exit 143' TERM INT HUP
+trap 'ns_hold_cleanup; rm -rf "$LOCK"' EXIT
 
 log_line() { # repo exit outcome cost plan todo reason branches
   local t line
@@ -262,6 +279,61 @@ fire() {
   log_line "$repo" "$RC" "$OUTCOME" "$COST" "$PLAN" "$TODO" "$REASON" "$branches"
 }
 
+# can_fire: the checks before a fire. Sets left (the budget for the fire), or fails with stop_cause set.
+can_fire() {
+  if [ -e "$NS_KILL_SWITCH" ]; then stop_cause="kill switch $NS_KILL_SWITCH"; return 1; fi
+  if [ "$fires_night" -ge "$NS_MAX_FIRES_NIGHT" ]; then stop_cause="night cap of $NS_MAX_FIRES_NIGHT fires"; return 1; fi
+  if [ $(($(ns_now) + NS_FIRE_WINDOW_MIN * 60)) -gt "$night_end" ]; then stop_cause="window end"; return 1; fi
+  if ! left=$(budget_left); then stop_cause="cost ledgers unreadable"; broken=1; return 1; fi
+  if [ -n "$left" ] && awk -v l="$left" 'BEGIN { exit !(l <= 0) }'; then stop_cause="budget exhausted"; return 1; fi
+}
+
+# held is the reason of the wait in progress (empty: not waiting), held_since when that wait began.
+held='' held_since=0
+held_min() { echo $((($(ns_now) - held_since) / 60)); }
+
+# ask_hold: one question to the hold hook, never running past the window end. Logs only what changed.
+# Returns 0 free, 1 wait (already slept; check everything again), 2 the night must end (stop_cause set).
+ask_hold() {
+  local t nap
+  t=$((night_end - $(ns_now)))
+  [ "$t" -lt "$NS_HOLD_TIMEOUT_S" ] || t=$NS_HOLD_TIMEOUT_S
+  [ "$t" -gt 0 ] || t=1
+  ns_hold_ask "$t"
+  case $HOLD_ANSWER in
+    free) return 0 ;;
+    hold | timeout) ;;
+    *)
+      event hold-error "$HOLD_REASON"
+      stop_cause=$HOLD_REASON broken=1
+      return 2
+      ;;
+  esac
+  if [ "$HOLD_REASON" != "$held" ]; then
+    [ -n "$held" ] || held_since=$(ns_now)
+    held=$HOLD_REASON
+    event hold "$held"
+  fi
+  # Sleep no further than the last moment a fire could start.
+  nap=$((night_end - NS_FIRE_WINDOW_MIN * 60 - $(ns_now)))
+  [ "$nap" -lt "$NS_HOLD_POLL_S" ] || nap=$NS_HOLD_POLL_S
+  [ "$nap" -gt 0 ] || nap=1
+  ns_sleep "$nap"
+  return 1
+}
+
+# held_stop: the night ended during a wait. Closes the wait in the log and names its reason in stop_cause.
+held_stop() {
+  event hold-end "waited $(held_min) min, no fire"
+  if [ "$HOLD_ANSWER" = timeout ] && [ "$stop_cause" = "window end" ]; then
+    # Busy is a normal night; a hook that no longer answers is not.
+    event hold-error "$HOLD_REASON, still so at the window end"
+    broken=1
+  fi
+  [ "$HOLD_ANSWER" = error ] || stop_cause="$stop_cause while waiting: $held"
+  held=''
+}
+
 pass=1
 while [ "$pass" -le "$NS_PASSES" ] && [ -z "$stop_cause" ]; do
   any=0
@@ -282,11 +354,15 @@ while [ "$pass" -le "$NS_PASSES" ] && [ -z "$stop_cause" ]; do
       continue
     fi
     while :; do
-      if [ -e "$NS_KILL_SWITCH" ]; then stop_cause="kill switch $NS_KILL_SWITCH"; break; fi
-      if [ "$fires_night" -ge "$NS_MAX_FIRES_NIGHT" ]; then stop_cause="night cap of $NS_MAX_FIRES_NIGHT fires"; break; fi
-      if [ $(($(ns_now) + NS_FIRE_WINDOW_MIN * 60)) -gt "$night_end" ]; then stop_cause="window end"; break; fi
-      if ! left=$(budget_left); then stop_cause="cost ledgers unreadable"; broken=1; break; fi
-      if [ -n "$left" ] && awk -v l="$left" 'BEGIN { exit !(l <= 0) }'; then stop_cause="budget exhausted"; break; fi
+      can_fire || break
+      if [ -n "$NS_HOLD_HOOK" ]; then
+        ask_hold
+        case $? in 1) continue ;; 2) break ;; esac
+        # The hook took time: check the kill switch, the window and the budget again.
+        can_fire || break
+        [ -z "$held" ] || event hold-end "waited $(held_min) min"
+        held=''
+      fi
       fire "$i" "$left"
       fires_night=$((fires_night + 1)) fires_repo=$((fires_repo + 1))
       case $RC in
@@ -305,6 +381,7 @@ while [ "$pass" -le "$NS_PASSES" ] && [ -z "$stop_cause" ]; do
         *) broken=1; break ;;
       esac
     done
+    [ -z "$held" ] || held_stop
   done
   [ "$any" = 1 ] || break
   pass=$((pass + 1))

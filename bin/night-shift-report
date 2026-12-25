@@ -209,6 +209,14 @@ while IFS=$'\t' read -r t night repo rc outcome cost plan todo reason branches; 
   fi
 done <<<"$LAST"
 
+# A hold hook that failed, or stopped answering, ended the night without belonging to any repo.
+hold_error=$(awk -F'\t' -v n="$NIGHT" '$2 == n && $5 == "event:hold-error" { r = $9 } END { print r }' "$NS_RUN_LOG")
+if [ -n "$hold_error" ]; then
+  n_broken=$((n_broken + 1))
+  BROKEN="$BROKEN- \`NS_HOLD_HOOK\`: $hold_error
+"
+fi
+
 spend=$(ns_spend "$SINCE" "$UNTIL" "$MONTH") || { ns_err "cost ledgers could not be read"; exit 1; }
 night_usd=${spend%% *} month_usd=${spend##* }
 unpriced=$(ns_unpriced "$SINCE" "$UNTIL") || { ns_err "cost ledgers could not be read"; exit 1; }

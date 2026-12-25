@@ -41,6 +41,40 @@ On a daylight-saving change night the window is off by the shift (one hour).
 | `NS_MAX_FIRES_NIGHT` | `12` | Fires per night across all repos. |
 | `NS_PASSES` | `1` | Passes over the repos list. With 2 or more, a later pass returns only to repos that hit their cap while still doing work. |
 
+### Waiting for a free machine
+
+| Key | Default | Meaning |
+|---|---|---|
+| `NS_HOLD_HOOK` | empty | Command asked before **every** fire whether the machine is free, run as `sh -c "$NS_HOLD_HOOK"`. Empty: fires never wait. |
+| `NS_HOLD_POLL_S` | `60` | Seconds between two questions while waiting. |
+| `NS_HOLD_TIMEOUT_S` | `30` | Seconds one run of the hook may take (never past the window end). |
+
+| The hook | The loop |
+|---|---|
+| exits 0 | Fires. |
+| exits 1 | Waits and asks again. The first line of the hook's stdout is the reason. |
+| exits with anything else (126 and 127 included: not executable, not found) | Ends the night as broken (exit 3) without firing. |
+| does not exit in time | Kills the hook and its process group, then waits as for exit 1. If the hook is still not answering at the window end, the night ends as broken. |
+
+For example, to wait while a systemd user unit is running:
+
+```sh
+NS_HOLD_HOOK='s=$(systemctl --user show -p ActiveState --value backup.service); case $s in inactive|failed) exit 0 ;; *) echo "backup.service is ${s:-unknown}"; exit 1 ;; esac'
+```
+
+`systemctl is-active` alone is not enough here: a `Type=oneshot` unit reads as `activating`, not `active`,
+while it runs. For anything longer than one line, point the key at a script of your own.
+
+During a wait the kill switch, the window end and the budget are checked before every question, and once
+more after the hook says the machine is free. The hook is only asked before a fire: a fire already running
+is not paused or stopped.
+
+The run log gets one `event:hold` line when a wait starts and one each time the reason changes, then one
+`event:hold-end`, so keep the reason stable (no load average or timestamp in it). A hook failure is an
+`event:hold-error` line. When the window ends during a wait, the night's end cause carries the reason, and
+the morning report shows it ("Night ended: window end while waiting: ..."); a hook failure is listed under
+Broken. `night-shift --check` runs the hook once and prints its answer, without firing.
+
 ### Billing and budget
 
 | Key | Default | Meaning |
@@ -130,7 +164,7 @@ worktree anyway, give it its own config first:
 | Path (under `NS_STATE_DIR`) | Written by | Content |
 |---|---|---|
 | `lock/` | `night-shift` | Single-instance lock (a directory holding the pid). A lock whose pid is gone is taken over. |
-| `runs.tsv` | `night-shift` | One tab-separated line per fire and per start/end event: `time`, `night`, `repo`, `exit`, `outcome`, `cost_usd` (the figure the budget counts: `cost_usd_reported` when the kit printed one, else `cost_usd`; empty in local mode), `plan`, `todo`, `reason`, `branches` (branches the fire created). `-` marks an empty field. |
+| `runs.tsv` | `night-shift` | One tab-separated line per fire and per event (start, end, and the waits of `NS_HOLD_HOOK`): `time`, `night`, `repo`, `exit`, `outcome`, `cost_usd` (the figure the budget counts: `cost_usd_reported` when the kit printed one, else `cost_usd`; empty in local mode), `plan`, `todo`, `reason`, `branches` (branches the fire created). `-` marks an empty field. |
 | `fires/<stamp>-<repo>-<n>.log` | `night-shift` | The full output of one fire (already redacted by the kit). |
 | `local-fires.tsv` | `night-shift` | One line per fire made with `NS_BILLING=local`: repo, start, end (UTC). Spend sums skip the ledger lines written inside those intervals. |
 | `reports/<night>.md` | `night-shift-report` | Each report. |
@@ -141,8 +175,8 @@ worktree anyway, give it its own config first:
 |---|---|---|
 | `night-shift` | 0 | Night ended normally (or outside the window, or another instance holds the lock). |
 | | 5 | At least one repo waits for you (a gate or a question) and none is broken. |
-| | 3 | At least one repo is broken (Circuit's Dead, no result line, not owned, not a repo). |
-| | 1 | Configuration or setup error, or the key wrapper refused. |
+| | 3 | At least one repo is broken (Circuit's Dead, no result line, not owned, not a repo), or `NS_HOLD_HOOK` failed. |
+| | 1 | Configuration or setup error, or the key wrapper refused. With `--check`: also a hold hook that fails or does not answer. |
 | `night-shift-key` | the command's | The command ran. |
 | | 10 | Kill switch on. |
 | | 11 | Key refused: missing, empty, symlink, wrong mode or owner, or no key at all. |
@@ -152,4 +186,4 @@ worktree anyway, give it its own config first:
 ## Test seam
 
 `NIGHT_SHIFT_TEST_CLOCK=<file>` makes the scripts read the current time (epoch seconds) from that file.
-The tests use it to move the clock without sleeping. Leave it unset in real use.
+The tests use it to move the clock without sleeping; the wait between two hold questions moves it forward. Leave it unset in real use.

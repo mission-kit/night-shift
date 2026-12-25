@@ -16,6 +16,20 @@ ns_now() {
   fi
 }
 
+# ns_sleep SECONDS: wait without delaying a signal (bash runs a trap only after a foreground command ends;
+# `wait` returns at once). With the test clock set it moves that clock forward instead of sleeping.
+NS_SLEEP_PID=''
+ns_sleep() {
+  if [ -n "${NIGHT_SHIFT_TEST_CLOCK:-}" ]; then
+    echo $(($(ns_now) + $1)) >"$NIGHT_SHIFT_TEST_CLOCK"
+    return 0
+  fi
+  sleep "$1" &
+  NS_SLEEP_PID=$!
+  wait "$NS_SLEEP_PID"
+  NS_SLEEP_PID=''
+}
+
 # ns_fmt EPOCH FORMAT: local time. ns_fmt_utc EPOCH FORMAT: UTC. GNU date first, then BSD/macOS date.
 ns_fmt() { date -d "@$1" "+$2" 2>/dev/null || date -r "$1" "+$2"; }
 ns_fmt_utc() { date -u -d "@$1" "+$2" 2>/dev/null || date -u -r "$1" "+$2"; }
@@ -72,6 +86,9 @@ ns_load_config() {
   NS_MAX_FIRES_REPO=${NS_MAX_FIRES_REPO:-4}
   NS_MAX_FIRES_NIGHT=${NS_MAX_FIRES_NIGHT:-12}
   NS_PASSES=${NS_PASSES:-1}
+  NS_HOLD_HOOK=${NS_HOLD_HOOK:-}
+  NS_HOLD_POLL_S=${NS_HOLD_POLL_S:-60}
+  NS_HOLD_TIMEOUT_S=${NS_HOLD_TIMEOUT_S:-30}
   NS_BILLING=${NS_BILLING:-subscription}
   NS_API_KEY_FILE=${NS_API_KEY_FILE:-}
   NS_NIGHT_BUDGET_USD=${NS_NIGHT_BUDGET_USD:-}
@@ -90,6 +107,62 @@ ns_load_config() {
   NS_LOCAL_FIRES=$NS_STATE_DIR/local-fires.tsv
   ns_export_gateway
   return 0
+}
+
+# ns_hold_ask LIMIT: run NS_HOLD_HOOK once, for at most LIMIT seconds. Sets HOLD_ANSWER and HOLD_REASON:
+#   free      exit 0
+#   hold      exit 1; the reason is the first line of its stdout
+#   timeout   no exit within LIMIT; the hook and everything it started in its process group are killed
+#   error     any other exit; the reason holds the status and the first line of its stderr
+# Call it in the current shell, not in $(...): it sets variables, and the EXIT trap needs HOLD_PID.
+# `set -m` gives the hook its own process group, so a hung child dies with it (macOS has no `timeout` or
+# `setsid`). The hook is polled, not waited for: a process stuck in the kernel ignores even SIGKILL.
+HOLD_PID='' HOLD_DIR='' HOLD_ANSWER='' HOLD_REASON=''
+ns_hold_ask() {
+  local deadline rc line=''
+  HOLD_ANSWER=error HOLD_REASON=''
+  HOLD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/night-shift-hold.XXXXXX") || {
+    HOLD_DIR='' HOLD_REASON="hold hook not run: no temporary directory"
+    return 0
+  }
+  set -m
+  sh -c "$NS_HOLD_HOOK" night-shift-hold >"$HOLD_DIR/out" 2>"$HOLD_DIR/err" </dev/null &
+  HOLD_PID=$!
+  set +m
+  deadline=$((SECONDS + $1))
+  while kill -0 "$HOLD_PID" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      disown "$HOLD_PID" 2>/dev/null
+      ns_hold_cleanup
+      HOLD_ANSWER=timeout HOLD_REASON="hold hook did not answer in $1 s"
+      return 0
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  wait "$HOLD_PID" 2>/dev/null
+  rc=$?
+  HOLD_PID=''
+  case $rc in
+    0) HOLD_ANSWER=free ;;
+    1)
+      IFS= read -r line <"$HOLD_DIR/out"
+      HOLD_ANSWER=hold HOLD_REASON=$(ns_clean_field "${line:0:200}")
+      [ "$HOLD_REASON" != - ] || HOLD_REASON="no reason given by the hold hook"
+      ;;
+    *)
+      IFS= read -r line <"$HOLD_DIR/err"
+      HOLD_REASON=$(ns_clean_field "hold hook exited $rc${line:+: ${line:0:200}}")
+      ;;
+  esac
+  ns_hold_cleanup
+}
+
+# ns_hold_cleanup: kill a hook (or a wait) still running and remove its temporary files. Safe at any time.
+ns_hold_cleanup() {
+  [ -z "$HOLD_PID" ] || kill -KILL -- "-$HOLD_PID" 2>/dev/null
+  [ -z "$NS_SLEEP_PID" ] || kill "$NS_SLEEP_PID" 2>/dev/null
+  [ -z "$HOLD_DIR" ] || rm -rf "$HOLD_DIR"
+  HOLD_PID='' NS_SLEEP_PID='' HOLD_DIR=''
 }
 
 # Endpoint and model-name variables the claude CLI reads. The config file is sourced, not exported, so a
